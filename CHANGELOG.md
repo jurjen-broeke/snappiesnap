@@ -4,6 +4,13 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.46.0 (2026-11-30)
+
+### Added
+
+- **Closing SnappieSnap with unsaved work asks first: Save, Discard or Cancel.** It lists the constructs and experiments that would be lost. Save writes each to its own file and asks where to put the ones that have none. If a save fails or you cancel it, the window stays open. On a Mac, Cmd+Q and Quit in the menu ask too. Quitting from the Dock or by logging out can't be stopped, so there you can only save or discard. A Cloning experiment's setup has no file to be saved in, so it isn't asked about.
+- **`ui.close` on the control channel** closes the window and says what to do with unsaved work. It refuses by default and never opens a dialog. `ui.state` lists what is unsaved.
+
 ## 0.45.1 (2026-11-30)
 
 ### Fixed

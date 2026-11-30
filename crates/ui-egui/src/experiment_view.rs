@@ -169,12 +169,7 @@ pub fn show(
         if r.lost_focus() && exp.name.trim().is_empty() {
             exp.name = exp.kind.label().to_string();
         }
-        let has_content = !exp.lanes.is_empty() || exp.reference.is_some() || !exp.reads.is_empty();
-        if !matches!(
-            exp.step,
-            ExperimentStep::NotStarted | ExperimentStep::Simulation
-        ) && has_content
-        {
+        if exp.savable() {
             ui.separator();
             let tip = match &exp.path {
                 Some(p) => format!("Save to {p}"),

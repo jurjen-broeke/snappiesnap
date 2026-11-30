@@ -34,6 +34,9 @@ pub struct LaunchOptions {
     pub check_for_updates: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod close;
+
 /// A command that needs confirmation because it would drop unsaved changes.
 struct Confirm {
     id: String,
@@ -49,6 +52,9 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     control: Option<crate::control::ControlServer>,
     confirm: Option<Confirm>,
+    /// Whether the window is being closed, and the question about unsaved work.
+    #[cfg(not(target_arch = "wasm32"))]
+    closing: close::Closing,
     title: String,
     seq_view: SeqViewState,
     trace_view: crate::trace_view::TraceViewState,
@@ -149,6 +155,8 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             control: None,
             confirm: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            closing: Default::default(),
             title: String::new(),
             seq_view: SeqViewState::default(),
             trace_view: Default::default(),
@@ -1335,7 +1343,10 @@ impl App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn ui_state(&self) -> Value {
+        let (unsaved, close_prompt) = self.close_state();
         json!({
+            "unsaved": unsaved,
+            "close_prompt": close_prompt,
             "state": self.state,
             "dark": self.tokens.dark,
             "title": self.title,
@@ -1365,6 +1376,7 @@ impl App {
                     Err(e) => Err(CmdError::invalid_params(format!("ui.set: {e}"))),
                 },
                 "ui.render" => self.render_request(&req.params),
+                "ui.close" => self.close_request(ctx, &req.params),
                 "ui.export_gel" => self.export_gel_request(&req.params),
                 "ui.export_map" => {
                     let path = req.params.get("path").and_then(Value::as_str);
@@ -4499,6 +4511,8 @@ impl eframe::App for App {
         #[cfg(not(target_arch = "wasm32"))]
         self.handle_control(ctx);
         #[cfg(not(target_arch = "wasm32"))]
+        self.guard_close(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         self.write_recording();
         #[cfg(not(target_arch = "wasm32"))]
         self.save_settings();
@@ -4548,6 +4562,8 @@ impl eframe::App for App {
     /// Ending the process while the view is intact avoids that, and keeps accessibility.
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.last_chance_to_save();
         self.finish();
         #[cfg(target_os = "macos")]
         std::process::exit(0);
@@ -4567,6 +4583,8 @@ impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.sync_tab();
         let ctx = ui.ctx().clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.close_dialog(&ctx);
         self.shortcuts(&ctx);
         let t = self.tokens;
         let chrome = egui::Frame::new()

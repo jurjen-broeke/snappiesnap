@@ -11,6 +11,9 @@
 // keep the console for diagnostics; the control channel's port is printed there.)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod mac_menu;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 
@@ -147,11 +150,26 @@ fn run(args: &[String]) -> ExitCode {
     // Installed builds look for a new release once at startup; never while an agent drives
     // the app through the control channel.
     options.check_for_updates = cfg!(feature = "update-check") && options.control_port.is_none();
+    // Kept until the app ends: the menu goes away with it.
+    #[cfg(target_os = "macos")]
+    let menu = std::rc::Rc::new(std::cell::RefCell::new(None));
+    #[cfg(target_os = "macos")]
+    let menu_slot = menu.clone();
     let result = eframe::run_native(
         "SnappieSnap",
         native,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, session, &options)))),
+        Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            match mac_menu::install(&cc.egui_ctx) {
+                Ok(m) => *menu_slot.borrow_mut() = Some(m),
+                // winit's own menu stays.
+                Err(e) => eprintln!("warning: the menu could not be set up: {e}"),
+            }
+            Ok(Box::new(App::new(&cc.egui_ctx, session, &options)))
+        }),
     );
+    #[cfg(target_os = "macos")]
+    drop(menu);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

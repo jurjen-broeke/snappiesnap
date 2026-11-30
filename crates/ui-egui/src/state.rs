@@ -548,6 +548,15 @@ impl Experiment {
         .unwrap_or_default()
     }
 
+    /// Whether there is anything a file could hold: set up past its first steps. (A cloning
+    /// experiment has no lanes or reads of its own, and is not saved.)
+    pub fn savable(&self) -> bool {
+        !matches!(
+            self.step,
+            ExperimentStep::NotStarted | ExperimentStep::Simulation
+        ) && (!self.lanes.is_empty() || self.reference.is_some() || !self.reads.is_empty())
+    }
+
     /// Whether what is shown differs from the file (or was never saved).
     pub fn unsaved(&self) -> bool {
         self.saved.as_deref() != Some(self.content_key().as_str())
