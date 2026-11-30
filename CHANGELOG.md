@@ -4,6 +4,12 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.45.1 (2026-11-30)
+
+### Fixed
+
+- **Closing the window on a Mac with a Touch Bar no longer ends in a crash report.** macOS said SnappieSnap quit unexpectedly, because of a clash between its Touch Bar support and the accessibility support as the window closed. A setting changed, or an edit recorded with `--record`, in the very last moment before closing is now written too.
+
 ## 0.45.0 (2026-11-27)
 
 ### Added

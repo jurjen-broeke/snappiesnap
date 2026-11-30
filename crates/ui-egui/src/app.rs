@@ -4538,9 +4538,30 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
+
+    /// The window is about to be torn down: write what the last frame changed.
+    ///
+    /// On macOS the process ends here. Once this returns, eframe drops the AccessKit adapter,
+    /// which puts the view's Objective-C class back to what it was before. On a Mac with a Touch
+    /// Bar, AppKit observes that view through KVO, which looks observers up by class. Removing
+    /// its observer after the class changed raises an exception, and macOS reports a crash.
+    /// Ending the process while the view is intact avoids that, and keeps accessibility.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_exit(&mut self) {
+        self.finish();
+        #[cfg(target_os = "macos")]
+        std::process::exit(0);
+    }
 }
 
 impl App {
+    /// Write everything that is otherwise written at the start of the next frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish(&mut self) {
+        self.write_recording();
+        self.save_settings();
+    }
+
     /// Draw the whole window. Used by the native window and by offscreen rendering, so both
     /// show exactly the same thing.
     pub fn draw(&mut self, ui: &mut egui::Ui) {
@@ -4744,7 +4765,8 @@ mod tests {
         app.run("insert", json!({"at": 99, "residues": "A"})); // fails: not recorded
         app.run("undo", json!({}));
         app.run("redo", json!({}));
-        app.write_recording();
+        // What closing the window writes: no later frame comes to do it.
+        app.finish();
         drop(app.recorder.take());
 
         let text = std::fs::read_to_string(&path).unwrap();
