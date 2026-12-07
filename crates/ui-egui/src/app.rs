@@ -3550,7 +3550,9 @@ impl App {
         let checked = crate::crispr_view::show_offtargets(ui, &t, &self.session, &mut self.crispr);
         ui.separator();
         let joined = crate::crispr_view::show_deletions(ui, &t, &self.session, &mut self.crispr);
-        match action.or(edit).or(checked).or(joined) {
+        ui.separator();
+        let based = crate::crispr_view::show_base_edit(ui, &t, &self.session, &mut self.crispr);
+        match action.or(edit).or(checked).or(joined).or(based) {
             Some(CrisprAction::Design(params)) => {
                 let answer = self
                     .session
@@ -3566,6 +3568,21 @@ impl App {
                 self.run("crispr_add_guide", params);
             }
             Some(CrisprAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(CrisprAction::BaseEdit(params)) => {
+                // A product opens in a new tab, so the answer is kept on this panel before
+                // the tabs change.
+                let answer = self
+                    .session
+                    .execute("crispr_base_edit", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_base_edits(answer.clone());
+                if let Ok(v) = answer {
+                    self.state.status = v
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
             Some(CrisprAction::Deletions(params)) => {
                 let answer = self
                     .session

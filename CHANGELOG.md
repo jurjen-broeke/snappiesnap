@@ -4,6 +4,15 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.51.0 (2026-12-07)
+
+### Added
+
+- **Change a single base, without a break.** A base editor is a Cas9 nickase fused to a deaminase: the guide opens an R-loop and the deaminase acts on the displaced strand over a short window, turning C into T (BE3) or A into G (ABE7.10). No break, no indel, no donor. The product opens as a new construct the same length as the original, with every feature exactly where it was and the edit in its construction history.
+- **Every bystander is shown.** An editor cannot be aimed at one base inside its window: *every* target base in there changes, and the extra ones are the usual reason a base edit gives the wrong protein. The panel lists all of them, and for each one the codon and amino acid it would make in any coding feature it falls in — so a C→T that turns a glutamine into a stop codon says exactly that. Name the base you wanted and the rest are marked bystanders.
+- **Two editors with checked windows**, each carrying the paper its window comes from: BE3 at protospacer positions 4–8 (Komor et al. 2016) and ABE7.10 at 4–7 (Gaudelli et al. 2017), counted from the PAM-distal end of the spacer. For an editor with a different window, name the nearest and give your own; the report always says which window it used.
+- **The window is a stated range, not a prediction.** Editing falls off towards the edges, varies with sequence and cell type, and a base just outside is sometimes edited too. Efficiency, indels from the nick and off-target deamination are not modelled, and the report says so rather than letting their absence read as a clean result.
+
 ## 0.50.0 (2026-12-07)
 
 ### Added

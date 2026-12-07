@@ -11,12 +11,14 @@
 //! break and its repair, and [`offtarget`] searches a space the caller chooses for the other
 //! places a guide could cut. See `plan/crispr.md`.
 
+pub mod base_edit;
 pub mod edit;
 pub mod guide;
 pub mod mmej;
 pub mod nuclease;
 pub mod offtarget;
 
+pub use base_edit::Editor;
 pub use edit::{Break, CutReport, Guide, Outcome, Repair, cut, repair, still_a_target};
 pub use guide::{
     Candidate, FEATURE_KIND, NAME_PREFIX, Oligos, Options, OrderFormat, Report, candidates, order,

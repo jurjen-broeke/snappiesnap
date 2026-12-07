@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use snappiesnap_bio::cloning::assemble;
+use snappiesnap_bio::crispr::base_edit;
 use snappiesnap_bio::crispr::edit::DEFAULT_MIN_ARM;
 use snappiesnap_bio::crispr::guide::{Options, OrderFormat, order, suggested_name};
 use snappiesnap_bio::crispr::mmej;
@@ -82,6 +83,26 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "indel", "delete_before": 0, "delete_after": 4, "insert": ""}}))
         .example(json!({"guides": ["grEGFP"], "repair": {"kind": "hdr", "document": 2, "min_arm": 30}, "name": "knock-in"}))
         .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "mmej", "pattern": 0, "min_microhomology": 2}})),
+        CommandSpec::query(
+            "crispr_base_editors",
+            "CRISPR Base Editors",
+            "The base editors available: the base each changes, the activity window it reaches, the nickase it is built on and the published reference the window comes from. Window positions are 1-based from the PAM-distal end of the spacer, with the PAM at 21-23. `filter` keeps the names containing it. Only editors whose window could be checked against the literature are listed; for another, name the nearest and give `window_start` and `window_end` to crispr_base_edit.",
+            base_editors,
+        )
+        .needs_document(false)
+        .menu("Experiments/CRISPR Base Editors")
+        .example(json!({}))
+        .example(json!({"filter": "ABE"})),
+        CommandSpec::session(
+            "crispr_base_edit",
+            "Simulate Base Edit",
+            "Change one base with a base editor, without a double-strand break. A base editor is a Cas9 nickase fused to a deaminase: the guide opens an R-loop and the deaminase acts on the displaced protospacer strand over a short window, so a cytosine editor turns C into T there and an adenine editor turns A into G. It cannot be aimed at one base inside its window: **every** target base in the window changes, and the extras — bystanders — are the usual reason a base edit gives the wrong protein, so all of them are listed with the amino acid each would make in any single-segment coding feature it falls in. Name `intended` to mark which one was wanted. `window_start` and `window_end` override the editor's published window, and the report always says which window it used. With `preview`, nothing is made; otherwise the product opens as a new construct, the same length as the original with every feature where it was, and the edit in its construction history. The window is a stated range, not an efficiency prediction.",
+            crispr_base_edit,
+        )
+        .menu("Experiments/Simulate Base Edit…")
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "preview": true}))
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "editor": "ABE7.10", "preview": true}))
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "editor": "BE3", "window_start": 1, "window_end": 20, "intended": 5, "name": "edited"})),
         CommandSpec::query(
             "crispr_mmej",
             "Predicted End-Joining Deletions",
@@ -1022,6 +1043,126 @@ fn crispr_mmej(s: &Session, p: MmejParams) -> Result<Value, CmdError> {
         .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("guide".to_string(), Value::String(name));
+    }
+    Ok(value)
+}
+
+fn base_editors(_s: &Session, p: FilterParams) -> Result<Value, CmdError> {
+    let wanted = p.filter.unwrap_or_default().to_ascii_lowercase();
+    let rows: Vec<Value> = base_edit::builtin()
+        .values()
+        .filter(|e| wanted.is_empty() || e.name.to_ascii_lowercase().contains(&wanted))
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "from": e.from,
+                "to": e.to,
+                "window": [e.window.0, e.window.1],
+                "nuclease": e.nuclease,
+                "reference": e.reference,
+                "notes": e.notes,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "editors": rows,
+        "notes": [
+            "window positions are 1-based from the PAM-distal end of the spacer, with the PAM \
+             at 21-23",
+            "only editors whose window could be checked against the published literature are \
+             here; for another, name the nearest and give `window`",
+        ],
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BaseEditParams {
+    /// The guide: a spacer sequence, or the name of a guide kept on the construct.
+    guide: String,
+    /// Which base editor (default BE3). `crispr_base_editors` lists them.
+    editor: Option<String>,
+    /// Override the editor's activity window: its first position, 1-based from the PAM-distal
+    /// end of the spacer.
+    window_start: Option<usize>,
+    /// Override its last position.
+    window_end: Option<usize>,
+    /// The position the edit is wanted at, 1-based from the PAM-distal end. Every other change
+    /// in the window is then marked a bystander.
+    intended: Option<usize>,
+    /// Report what would change without making the product.
+    #[serde(default)]
+    preview: bool,
+    /// What to call the product.
+    name: Option<String>,
+}
+
+fn crispr_base_edit(s: &mut Session, p: BaseEditParams) -> Result<Value, CmdError> {
+    let editor_name = p.editor.as_deref().unwrap_or("BE3");
+    let e = base_edit::lookup(editor_name).ok_or_else(|| {
+        CmdError::new(
+            ErrorCode::NotFound,
+            format!("no base editor called {editor_name}"),
+        )
+        .with_hint("crispr_base_editors lists the ones available")
+    })?;
+    // The guide is located with the nuclease the editor is built on, so its window is counted
+    // from the right end of the spacer.
+    let n = pick(Some(&e.nuclease))?;
+    let m = s.molecule()?.clone();
+    let resolved = resolve_guides(&m, n, std::slice::from_ref(&p.guide))?;
+    let (name, candidate) = resolved
+        .into_iter()
+        .next()
+        .ok_or_else(|| CmdError::invalid_params("name a guide"))?;
+    let window = match (p.window_start, p.window_end) {
+        (None, None) => None,
+        (a, b) => Some((a.unwrap_or(e.window.0), b.unwrap_or(e.window.1))),
+    };
+    let o = base_edit::Options {
+        window,
+        intended: p.intended,
+    };
+    let report = base_edit::edits(&m, &candidate, &name, e, &o).map_err(fail)?;
+    let mut value = serde_json::to_value(&report)
+        .map_err(|err| CmdError::new(ErrorCode::Internal, err.to_string()))?;
+    let description = base_edit::describe(&report);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "description".to_string(),
+            Value::String(description.clone()),
+        );
+    }
+    if p.preview {
+        return Ok(value);
+    }
+    let mut product = base_edit::apply(&m, &report).map_err(fail)?;
+    product.rename(
+        &p.name
+            .unwrap_or_else(|| format!("{} {}", m.name(), e.name))
+            .chars()
+            .take(200)
+            .collect::<String>(),
+    )?;
+    let details = format!("base editing with {} and {name}: {description}", e.name);
+    // A base edit substitutes bases without changing the length, which the interchange
+    // formats call a replacement.
+    super::cloning::record(
+        &mut product,
+        "replace",
+        &details,
+        vec![HistoryNode::input(&m)],
+        vec![super::cloning::summary(
+            "replace",
+            &[(
+                "val1",
+                report.changes.first().map_or(0, |c| c.at).to_string(),
+            )],
+        )],
+    )?;
+    let opened = super::cloning::open_product(s, product, false)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("product".to_string(), opened);
     }
     Ok(value)
 }

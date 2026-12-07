@@ -30,6 +30,40 @@ pub enum CrisprAction {
     OffTargets(Value),
     /// Predict the deletions end joining makes likely: `crispr_mmej` params.
     Deletions(Value),
+    /// Preview or make a base edit: `crispr_base_edit` params.
+    BaseEdit(Value),
+}
+
+/// One base a base editor would change, as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownChange {
+    /// Where in the spacer, 1-based from the PAM-distal end.
+    pub position: usize,
+    /// Where in the molecule, 0-based on the top strand.
+    pub at: usize,
+    pub from: String,
+    pub to: String,
+    pub intended: bool,
+    pub in_features: Vec<String>,
+    /// What it does to a protein, as one line each.
+    pub protein: Vec<String>,
+    /// Whether any of those makes a stop codon.
+    pub stop_gained: bool,
+}
+
+/// What one base edit would do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseEdits {
+    pub editor: String,
+    pub guide: String,
+    pub window: (usize, usize),
+    pub window_sequence: String,
+    pub changes: Vec<ShownChange>,
+    pub bystanders: usize,
+    pub description: String,
+    /// Set when the product was made rather than previewed.
+    pub product: Option<String>,
+    pub notes: Vec<String>,
 }
 
 /// One deletion end joining makes likely, as shown.
@@ -197,6 +231,12 @@ pub struct CrisprState {
     pub mmej_window: usize,
     /// What the last end-joining prediction found.
     pub deletions: Option<Result<Deletions, String>>,
+    /// The guide the base edit is for, by name.
+    pub editing: Option<String>,
+    /// Which base editor.
+    pub editor: String,
+    /// What the last base edit previewed or made.
+    pub base_edits: Option<Result<BaseEdits, String>>,
 }
 
 impl Default for CrisprState {
@@ -227,6 +267,9 @@ impl Default for CrisprState {
             min_microhomology: 3,
             mmej_window: 40,
             deletions: None,
+            editing: None,
+            editor: "BE3".to_string(),
+            base_edits: None,
         }
     }
 }
@@ -374,6 +417,46 @@ impl CrisprState {
         }));
     }
 
+    /// The `crispr_base_edit` params for the guide and editor chosen.
+    pub fn base_edit_params(&self, preview: bool) -> Value {
+        json!({
+            "guide": self.editing.clone().unwrap_or_default(),
+            "editor": self.editor,
+            "preview": preview,
+        })
+    }
+
+    /// Keep what `crispr_base_edit` answered.
+    pub fn set_base_edits(&mut self, answer: Result<Value, String>) {
+        self.base_edits = Some(answer.map(|v| {
+            BaseEdits {
+                editor: text_at(&v, "editor"),
+                guide: text_at(&v, "guide"),
+                window: v
+                    .get("window")
+                    .and_then(Value::as_array)
+                    .and_then(|a| {
+                        Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize))
+                    })
+                    .unwrap_or((0, 0)),
+                window_sequence: text_at(&v, "window_sequence"),
+                description: text_at(&v, "description"),
+                bystanders: v.get("bystanders").and_then(Value::as_u64).unwrap_or(0) as usize,
+                product: v
+                    .get("product")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                notes: strings(v.get("notes")),
+                changes: v
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_change).collect())
+                    .unwrap_or_default(),
+            }
+        }));
+    }
+
     /// The `crispr_guides` params, looking in `target` when there is one.
     pub fn params(&self, target: Option<Range>) -> Value {
         let avoid: Vec<String> = self
@@ -417,6 +500,49 @@ impl CrisprState {
             }
         }
     }
+}
+
+fn text_at(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn parse_change(v: &Value) -> Option<ShownChange> {
+    let protein: Vec<&Value> = v
+        .get("protein")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    Some(ShownChange {
+        position: v.get("position")?.as_u64()? as usize,
+        at: v.get("at")?.as_u64()? as usize,
+        from: text_at(v, "top_from"),
+        to: text_at(v, "top_to"),
+        intended: v.get("intended").and_then(Value::as_bool).unwrap_or(false),
+        in_features: strings(v.get("in_features")),
+        stop_gained: protein
+            .iter()
+            .any(|p| p.get("stop_gained").and_then(Value::as_bool) == Some(true)),
+        protein: protein
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {}{}{}{}",
+                    text_at(p, "feature"),
+                    text_at(p, "from_amino_acid"),
+                    p.get("codon").and_then(Value::as_u64).unwrap_or(0),
+                    text_at(p, "to_amino_acid"),
+                    if p.get("silent").and_then(Value::as_bool) == Some(true) {
+                        " (silent)"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect(),
+    })
 }
 
 fn parse_pattern(v: &Value) -> Option<ShownPattern> {
@@ -686,6 +812,171 @@ pub fn show_edit(
         }
         Some(Err(e)) => {
             ui.label(RichText::new(e).color(t.error));
+        }
+        None => {}
+    }
+    action
+}
+
+/// The base-editing block: what a base editor would change inside its window, including the
+/// bystanders, and a button to make the product.
+pub fn show_base_edit(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let kept = kept_guides(session);
+    ui.label(RichText::new("Change one base, without a break").strong());
+    if kept.is_empty() {
+        ui.label(
+            RichText::new(
+                "Keep a guide first: design one above and press Keep. A base editor works \
+                 through a guide, over a short window inside the protospacer.",
+            )
+            .small()
+            .color(t.text_muted),
+        );
+        return None;
+    }
+    if !state.editing.as_ref().is_some_and(|c| kept.contains(c)) {
+        state.editing = kept.first().cloned();
+    }
+    let editors: Vec<String> = snappiesnap_engine::bio::crispr::base_edit::builtin()
+        .keys()
+        .cloned()
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Editor");
+        egui::ComboBox::from_id_salt("crispr-editor")
+            .selected_text(state.editor.as_str())
+            .show_ui(ui, |ui| {
+                for e in &editors {
+                    ui.selectable_value(&mut state.editor, e.clone(), e);
+                }
+            });
+        ui.label("with");
+        egui::ComboBox::from_id_salt("crispr-editing")
+            .selected_text(state.editing.clone().unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for g in &kept {
+                    ui.selectable_value(&mut state.editing, Some(g.clone()), g);
+                }
+            });
+        let ready = state.editing.is_some();
+        if ui
+            .add_enabled(ready, egui::Button::new("What would change?"))
+            .clicked()
+        {
+            action = Some(CrisprAction::BaseEdit(state.base_edit_params(true)));
+        }
+        let can_make = matches!(&state.base_edits, Some(Ok(b)) if !b.changes.is_empty());
+        if ui
+            .add_enabled(ready && can_make, egui::Button::new("Make it"))
+            .on_hover_text("The product opens as a new construct; this one is not changed")
+            .clicked()
+        {
+            action = Some(CrisprAction::BaseEdit(state.base_edit_params(false)));
+        }
+    });
+    match &state.base_edits {
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(t.error));
+        }
+        Some(Ok(b)) => {
+            ui.label(
+                RichText::new(format!(
+                    "Window {}-{} of the spacer reads {}.",
+                    b.window.0, b.window.1, b.window_sequence
+                ))
+                .small()
+                .color(t.text_muted),
+            );
+            if b.changes.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "{} would change nothing with {}.",
+                        b.editor, b.guide
+                    ))
+                    .strong(),
+                );
+            } else {
+                egui::Grid::new("crispr-base-edits")
+                    .striped(true)
+                    .num_columns(5)
+                    .spacing(vec2(14.0, 4.0))
+                    .show(ui, |ui| {
+                        for h in ["At", "Change", "Position", "Protein", "In"] {
+                            ui.label(RichText::new(h).small().color(t.text_muted));
+                        }
+                        ui.end_row();
+                        for c in &b.changes {
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{}", c.at + 1)).small(),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to select the base")
+                                .clicked()
+                            {
+                                action = Some(CrisprAction::Select(Range::new(c.at, c.at + 1)));
+                            }
+                            ui.label(
+                                RichText::new(format!("{} to {}", c.from, c.to))
+                                    .monospace()
+                                    .small(),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} of spacer", c.position))
+                                    .small()
+                                    .color(t.text_muted),
+                            );
+                            let protein = match c.protein.is_empty() {
+                                true => "-".to_string(),
+                                false => c.protein.join("; "),
+                            };
+                            ui.label(RichText::new(protein).small().color(if c.stop_gained {
+                                t.text
+                            } else {
+                                t.text_muted
+                            }))
+                            .on_hover_text(if c.stop_gained {
+                                "This change makes a stop codon"
+                            } else {
+                                "The amino acid before and after, by codon number"
+                            });
+                            ui.label(
+                                RichText::new(if c.in_features.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    c.in_features.join(", ")
+                                })
+                                .small()
+                                .color(t.text_muted),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                if b.bystanders > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of these is a bystander: an editor cannot be aimed at one base \
+                             inside its window.",
+                            b.bystanders
+                        ))
+                        .small(),
+                    );
+                }
+            }
+            if let Some(name) = &b.product {
+                ui.label(RichText::new(format!("{name} opened in a new tab.")).small());
+            }
+            for n in &b.notes {
+                ui.label(RichText::new(n).small().color(t.text_muted));
+            }
         }
         None => {}
     }
@@ -1269,6 +1560,55 @@ mod tests {
     }
 
     #[test]
+    fn base_edit_params_and_answers_follow_the_panel() {
+        let mut s = CrisprState {
+            editing: Some("grEGFP".into()),
+            editor: "ABE7.10".into(),
+            ..CrisprState::default()
+        };
+        let p = s.base_edit_params(true);
+        assert_eq!(p["guide"], "grEGFP");
+        assert_eq!(p["editor"], "ABE7.10");
+        assert_eq!(p["preview"], true);
+        assert_eq!(s.base_edit_params(false)["preview"], false);
+
+        s.set_base_edits(Ok(json!({
+            "editor": "BE3", "guide": "grEGFP", "window": [4, 8],
+            "window_sequence": "CAATG", "bystanders": 1,
+            "description": "BE3 with grEGFP: C25T",
+            "notes": ["a stated range"],
+            "product": {"name": "knockout", "length": 62},
+            "changes": [{
+                "position": 4, "at": 24, "from": "C", "to": "T",
+                "top_from": "C", "top_to": "T", "intended": true,
+                "in_features": ["orf"],
+                "protein": [{
+                    "feature": "orf", "codon": 2, "from_codon": "CAA", "to_codon": "TAA",
+                    "from_amino_acid": "Q", "to_amino_acid": "*",
+                    "silent": false, "stop_gained": true, "stop_lost": false
+                }]
+            }]
+        })));
+        let Some(Ok(b)) = &s.base_edits else {
+            panic!("{:?}", s.base_edits)
+        };
+        assert_eq!(b.window, (4, 8));
+        assert_eq!(b.window_sequence, "CAATG");
+        assert_eq!(b.bystanders, 1);
+        assert_eq!(b.product.as_deref(), Some("knockout"));
+        assert_eq!(b.changes.len(), 1);
+        let c = &b.changes[0];
+        // The change is shown as it reads on the top strand, at its 1-based position.
+        assert_eq!((c.at, c.from.as_str(), c.to.as_str()), (24, "C", "T"));
+        assert!(c.intended);
+        assert!(c.stop_gained);
+        assert_eq!(c.protein, vec!["orf Q2*".to_string()]);
+
+        s.set_base_edits(Err("no".into()));
+        assert!(s.base_edits.unwrap().is_err());
+    }
+
+    #[test]
     fn mmej_params_and_answers_follow_the_panel() {
         let mut s = CrisprState {
             joining: Some("grEGFP".into()),
@@ -1468,9 +1808,19 @@ mod tests {
             "{:?}",
             state.deletions
         );
+        state.editing = state.checking.clone();
+        let answer = session
+            .execute("crispr_base_edit", state.base_edit_params(true))
+            .map_err(|e| e.message);
+        state.set_base_edits(answer);
+        assert!(
+            matches!(&state.base_edits, Some(Ok(_))),
+            "{:?}",
+            state.base_edits
+        );
         let image = crate::offscreen::render(
             1400,
-            1000,
+            1240,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {
@@ -1482,6 +1832,8 @@ mod tests {
                     show_offtargets(ui, &t, &session, &mut state);
                     ui.separator();
                     show_deletions(ui, &t, &session, &mut state);
+                    ui.separator();
+                    show_base_edit(ui, &t, &session, &mut state);
                 });
             },
         )
