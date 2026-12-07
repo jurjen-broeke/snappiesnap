@@ -3546,7 +3546,9 @@ impl App {
         let action = crate::crispr_view::show(ui, &t, &self.session, &mut self.crispr);
         ui.separator();
         let edit = crate::crispr_view::show_edit(ui, &t, &self.session, &mut self.crispr);
-        match action.or(edit) {
+        ui.separator();
+        let checked = crate::crispr_view::show_offtargets(ui, &t, &self.session, &mut self.crispr);
+        match action.or(edit).or(checked) {
             Some(CrisprAction::Design(params)) => {
                 let answer = self
                     .session
@@ -3562,6 +3564,13 @@ impl App {
                 self.run("crispr_add_guide", params);
             }
             Some(CrisprAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(CrisprAction::OffTargets(params)) => {
+                let answer = self
+                    .session
+                    .execute("crispr_offtargets", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_off_targets(answer);
+            }
             Some(CrisprAction::Edit(params)) => {
                 // The product opens in a new tab, so the answer is kept on this one's panel
                 // before the tabs change.

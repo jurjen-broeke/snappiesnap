@@ -7,12 +7,14 @@
 //! Cas12a, the nickases and a variant a lab has of its own therefore share the same code, and
 //! adding one is a line of text ([`nuclease::parse`]).
 //!
-//! Phase 1 (this module) finds and scores guides and writes the oligos to order. Simulating
-//! the break and its repair, and searching for off-targets, follow; see `plan/crispr.md`.
+//! [`guide`] finds and scores guides and writes the oligos to order, [`edit`] simulates the
+//! break and its repair, and [`offtarget`] searches a space the caller chooses for the other
+//! places a guide could cut. See `plan/crispr.md`.
 
 pub mod edit;
 pub mod guide;
 pub mod nuclease;
+pub mod offtarget;
 
 pub use edit::{Break, CutReport, Guide, Outcome, Repair, cut, repair, still_a_target};
 pub use guide::{
@@ -22,6 +24,7 @@ pub use guide::{
 pub use nuclease::{
     Chemistry, CutGeometry, CutSite, NickedStrand, Nuclease, NucleaseError, Overhang, PamSide,
 };
+pub use offtarget::{OffTarget, SpaceSummary, Target};
 
 /// Why a CRISPR operation could not be carried out.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

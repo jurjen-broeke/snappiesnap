@@ -26,6 +26,38 @@ pub enum CrisprAction {
     Copy(String),
     /// Simulate the edit: `crispr_edit` params.
     Edit(Value),
+    /// Search for off-targets: `crispr_offtargets` params.
+    OffTargets(Value),
+}
+
+/// One place a guide could cut, as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownHit {
+    pub source: String,
+    pub range: Range,
+    pub strand: Strand,
+    pub protospacer: String,
+    pub pam: String,
+    pub mismatches: usize,
+    /// Which positions differ, 1-based from the 5' end of the spacer.
+    pub positions: Vec<usize>,
+    pub in_seed: bool,
+    pub score: Option<f64>,
+    pub in_features: Vec<String>,
+    pub exact: bool,
+}
+
+/// What one off-target search found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffTargets {
+    pub guide: String,
+    pub spacer: String,
+    pub specificity: Option<f64>,
+    /// What was searched, in words. Always shown beside the number.
+    pub searched: String,
+    pub hits: Vec<ShownHit>,
+    pub found: usize,
+    pub notes: Vec<String>,
 }
 
 /// How the break is repaired, as the panel offers it.
@@ -124,6 +156,14 @@ pub struct CrisprState {
     pub min_arm: usize,
     /// What the last simulated edit said.
     pub edit_result: Option<Result<String, String>>,
+    /// The guide the off-target search is for, by name.
+    pub checking: Option<String>,
+    /// Positions that may differ from the spacer.
+    pub ot_mismatches: usize,
+    /// Search every open tab, not just this construct.
+    pub ot_all_open: bool,
+    /// What the last off-target search found.
+    pub off_targets: Option<Result<OffTargets, String>>,
 }
 
 impl Default for CrisprState {
@@ -146,6 +186,10 @@ impl Default for CrisprState {
             donor: None,
             min_arm: 30,
             edit_result: None,
+            checking: None,
+            ot_mismatches: 3,
+            ot_all_open: false,
+            off_targets: None,
         }
     }
 }
@@ -203,6 +247,47 @@ impl CrisprState {
         }));
     }
 
+    /// The `crispr_offtargets` params for the guide and space chosen.
+    pub fn offtarget_params(&self) -> Value {
+        json!({
+            "guide": self.checking.clone().unwrap_or_default(),
+            "nuclease": self.nuclease,
+            "max_mismatches": self.ot_mismatches,
+            "all_open": self.ot_all_open,
+        })
+    }
+
+    /// Keep what `crispr_offtargets` answered.
+    pub fn set_off_targets(&mut self, answer: Result<Value, String>) {
+        self.off_targets = Some(answer.map(|v| {
+            OffTargets {
+                guide: v
+                    .get("guide")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                spacer: v
+                    .get("spacer")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                specificity: v.get("specificity").and_then(Value::as_f64),
+                searched: v
+                    .get("searched")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                found: v.get("found").and_then(Value::as_u64).unwrap_or(0) as usize,
+                notes: strings(v.get("notes")),
+                hits: v
+                    .get("hits")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_hit).collect())
+                    .unwrap_or_default(),
+            }
+        }));
+    }
+
     /// The `crispr_guides` params, looking in `target` when there is one.
     pub fn params(&self, target: Option<Range>) -> Value {
         let avoid: Vec<String> = self
@@ -246,6 +331,34 @@ impl CrisprState {
             }
         }
     }
+}
+
+fn parse_hit(v: &Value) -> Option<ShownHit> {
+    let locus = v.get("where")?;
+    let range = serde_json::from_value(locus.get("range")?.clone()).ok()?;
+    let strand = serde_json::from_value(locus.get("strand")?.clone()).ok()?;
+    Some(ShownHit {
+        source: locus.get("source")?.as_str()?.to_string(),
+        range,
+        strand,
+        protospacer: v.get("protospacer")?.as_str()?.to_string(),
+        pam: v.get("pam")?.as_str()?.to_string(),
+        mismatches: v.get("mismatches").and_then(Value::as_u64).unwrap_or(0) as usize,
+        positions: v
+            .get("positions")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        in_seed: v.get("in_seed").and_then(Value::as_bool).unwrap_or(false),
+        score: v.get("score").and_then(Value::as_f64),
+        in_features: strings(v.get("in_features")),
+        exact: v.get("exact").and_then(Value::as_bool).unwrap_or(false),
+    })
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -477,6 +590,189 @@ pub fn show_edit(
         None => {}
     }
     action
+}
+
+/// The off-target block: which guide, how many mismatches, what space, and the hits.
+pub fn show_offtargets(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let kept = kept_guides(session);
+    ui.label(RichText::new("Where else could it cut?").strong());
+    if kept.is_empty() {
+        ui.label(
+            RichText::new(
+                "Keep a guide first: design one above and press Keep. Off-targets are looked \
+                 for in a space you choose, never in a genome SnappieSnap doesn't have.",
+            )
+            .small()
+            .color(t.text_muted),
+        );
+        return None;
+    }
+    if !state.checking.as_ref().is_some_and(|c| kept.contains(c)) {
+        state.checking = kept.first().cloned();
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Check");
+        egui::ComboBox::from_id_salt("crispr-checking")
+            .selected_text(state.checking.clone().unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for g in &kept {
+                    ui.selectable_value(&mut state.checking, Some(g.clone()), g);
+                }
+            });
+        ui.label("allowing up to");
+        ui.add(
+            egui::DragValue::new(&mut state.ot_mismatches)
+                .range(0..=6)
+                .suffix(" mismatches"),
+        )
+        .on_hover_text("Positions that may differ from the spacer");
+        ui.label("in");
+        ui.checkbox(&mut state.ot_all_open, "every open tab")
+            .on_hover_text(
+                "Off by default: only this construct is searched. SnappieSnap ships no genomes, \
+                 so the space is always one you chose",
+            );
+        if ui
+            .add_enabled(state.checking.is_some(), egui::Button::new("Search"))
+            .clicked()
+        {
+            action = Some(CrisprAction::OffTargets(state.offtarget_params()));
+        }
+    });
+    ui.label(
+        RichText::new(
+            "To search a genome, a transcriptome or a vector set, run crispr_offtargets with a \
+             `file`: every record in it is searched under its own name.",
+        )
+        .small()
+        .color(t.text_muted),
+    );
+    match &state.off_targets {
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(t.error));
+        }
+        Some(Ok(r)) => show_hits(ui, t, r, &mut action),
+        None => {}
+    }
+    action
+}
+
+/// The hits of one search, with the mismatched bases picked out.
+fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<CrisprAction>) {
+    // The space is printed with the number, never without it: a specificity against one
+    // plasmid is not a genome-wide claim.
+    let headline = match r.specificity {
+        Some(s) => format!("{} % specific in {}", round1(s), r.searched),
+        None => format!("searched {}", r.searched),
+    };
+    ui.label(RichText::new(headline).strong());
+    let others = r.hits.iter().filter(|h| !h.exact).count();
+    ui.label(
+        RichText::new(format!(
+            "{} hit{} in all: {} exact, {others} with mismatches.",
+            r.found,
+            if r.found == 1 { "" } else { "s" },
+            r.hits.iter().filter(|h| h.exact).count(),
+        ))
+        .small()
+        .color(t.text_muted),
+    );
+    egui::Grid::new("crispr-offtargets")
+        .striped(true)
+        .num_columns(7)
+        .spacing(vec2(14.0, 4.0))
+        .show(ui, |ui| {
+            for h in ["Where", "Protospacer", "PAM", "Diff", "Seed", "Score", "In"] {
+                ui.label(RichText::new(h).small().color(t.text_muted));
+            }
+            ui.end_row();
+            for hit in &r.hits {
+                let at = format!(
+                    "{} {} {}",
+                    hit.source,
+                    hit.range.start + 1,
+                    if hit.strand == Strand::Reverse {
+                        "rev"
+                    } else {
+                        "fwd"
+                    }
+                );
+                if ui
+                    .add(egui::Label::new(RichText::new(at).small()).sense(Sense::click()))
+                    .on_hover_text("Click to select it, where it is on this construct")
+                    .clicked()
+                {
+                    *action = Some(CrisprAction::Select(hit.range));
+                }
+                // The protospacer with the bases that differ picked out, so the eye finds the
+                // mismatches without counting positions.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (i, c) in hit.protospacer.chars().enumerate() {
+                        let differs = hit.positions.contains(&(i + 1));
+                        let text = RichText::new(c.to_string()).monospace();
+                        ui.label(if differs {
+                            text.color(t.error).strong()
+                        } else {
+                            text.color(t.text_muted)
+                        });
+                    }
+                });
+                ui.label(RichText::new(&hit.pam).monospace().small());
+                ui.label(
+                    RichText::new(if hit.exact {
+                        "exact".to_string()
+                    } else {
+                        format!("{}", hit.mismatches)
+                    })
+                    .small(),
+                );
+                ui.label(
+                    RichText::new(if hit.in_seed { "seed" } else { "-" })
+                        .small()
+                        .color(if hit.in_seed { t.text } else { t.text_muted }),
+                )
+                .on_hover_text(
+                    "A mismatch in the 12 bases next to the PAM: those are the ones Cas9 \
+                     tolerates least",
+                );
+                ui.label(
+                    RichText::new(match hit.score {
+                        Some(s) => round1(s),
+                        None => "-".to_string(),
+                    })
+                    .small(),
+                )
+                .on_hover_text("MIT/Hsu score, 0-100: how likely this site is to be cut");
+                ui.label(
+                    RichText::new(if hit.in_features.is_empty() {
+                        "-".to_string()
+                    } else {
+                        hit.in_features.join(", ")
+                    })
+                    .small()
+                    .color(t.text_muted),
+                );
+                ui.end_row();
+            }
+        });
+    for n in &r.notes {
+        ui.label(RichText::new(n).small().color(t.text_muted));
+    }
+}
+
+fn round1(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.1}")
+    } else {
+        "-".to_string()
+    }
 }
 
 pub fn show(
@@ -752,6 +1048,55 @@ mod tests {
     }
 
     #[test]
+    fn offtarget_params_and_answers_follow_the_panel() {
+        let mut s = CrisprState {
+            checking: Some("grEGFP".into()),
+            ot_mismatches: 2,
+            ot_all_open: true,
+            ..CrisprState::default()
+        };
+        let p = s.offtarget_params();
+        assert_eq!(p["guide"], "grEGFP");
+        assert_eq!(p["max_mismatches"], 2);
+        assert_eq!(p["all_open"], true);
+
+        s.set_off_targets(Ok(json!({
+            "guide": "grEGFP",
+            "spacer": "GCATCAGTACGTGCATTCAG",
+            "specificity": 48.8,
+            "searched": "ot (1069 bases)",
+            "found": 2,
+            "notes": ["no CFD score"],
+            "hits": [{
+                "where": {"source": "ot", "range": {"start": 200, "end": 220}, "strand": "forward"},
+                "protospacer": "GCATCAGTACGTGCATTCAG", "pam": "AGG",
+                "mismatches": 0, "positions": [], "from_pam": [],
+                "in_seed": false, "score": 100.0, "in_features": [], "exact": true
+            }, {
+                "where": {"source": "ot", "range": {"start": 523, "end": 543}, "strand": "reverse"},
+                "protospacer": "GAATCAGTACGTGCATTCAG", "pam": "TGG",
+                "mismatches": 1, "positions": [2], "from_pam": [19],
+                "in_seed": false, "score": 100.0, "in_features": ["lacZ"], "exact": false
+            }]
+        })));
+        let Some(Ok(r)) = &s.off_targets else {
+            panic!("{:?}", s.off_targets)
+        };
+        assert_eq!(r.found, 2);
+        assert_eq!(r.specificity, Some(48.8));
+        // The space travels with the number, always.
+        assert_eq!(r.searched, "ot (1069 bases)");
+        assert_eq!(r.hits.len(), 2);
+        assert!(r.hits[0].exact);
+        assert_eq!(r.hits[1].positions, vec![2]);
+        assert_eq!(r.hits[1].strand, Strand::Reverse);
+        assert_eq!(r.hits[1].in_features, vec!["lacZ".to_string()]);
+
+        s.set_off_targets(Err("no".into()));
+        assert!(s.off_targets.unwrap().is_err());
+    }
+
+    #[test]
     fn edit_params_follow_the_panel() {
         let mut s = CrisprState {
             cutting_with: vec!["grEGFP".into()],
@@ -831,9 +1176,22 @@ mod tests {
             )
             .unwrap();
         state.repair = RepairKind::Hdr;
+        // And a real off-target search, so the hit table has rows.
+        state.ot_mismatches = 4;
+        state.checking = kept_guides(&session).first().cloned();
+        assert!(state.checking.is_some());
+        let answer = session
+            .execute("crispr_offtargets", state.offtarget_params())
+            .map_err(|e| e.message);
+        state.set_off_targets(answer);
+        assert!(
+            matches!(&state.off_targets, Some(Ok(r)) if !r.hits.is_empty()),
+            "{:?}",
+            state.off_targets
+        );
         let image = crate::offscreen::render(
             1400,
-            460,
+            760,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {
@@ -841,6 +1199,8 @@ mod tests {
                     show(ui, &t, &session, &mut state);
                     ui.separator();
                     show_edit(ui, &t, &session, &mut state);
+                    ui.separator();
+                    show_offtargets(ui, &t, &session, &mut state);
                 });
             },
         )

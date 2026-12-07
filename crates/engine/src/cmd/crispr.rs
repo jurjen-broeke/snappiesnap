@@ -16,12 +16,13 @@ use snappiesnap_bio::cloning::assemble;
 use snappiesnap_bio::crispr::edit::DEFAULT_MIN_ARM;
 use snappiesnap_bio::crispr::guide::{Options, OrderFormat, order, suggested_name};
 use snappiesnap_bio::crispr::nuclease::{self, Nuclease};
+use snappiesnap_bio::crispr::offtarget;
 use snappiesnap_bio::crispr::{
     Candidate, CrisprError, CutReport, FEATURE_KIND, Guide, Repair, candidates, cut, repair,
     still_a_target,
 };
 use snappiesnap_bio::enzymes::Enzyme;
-use snappiesnap_doc::{HistoryNode, NewFeature, Qualifier, Range, Segment, Strand};
+use snappiesnap_doc::{HistoryNode, Molecule, NewFeature, Qualifier, Range, Segment, Strand};
 
 use crate::{CmdError, CommandSpec, ErrorCode, Session};
 
@@ -79,6 +80,17 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "precise"}}))
         .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "indel", "delete_before": 0, "delete_after": 4, "insert": ""}}))
         .example(json!({"guides": ["grEGFP"], "repair": {"kind": "hdr", "document": 2, "min_arm": 30}, "name": "knock-in"})),
+        CommandSpec::query(
+            "crispr_offtargets",
+            "CRISPR Off-Targets",
+            "The other places a guide could cut, in a space you choose. SnappieSnap ships no genomes, so the search space is explicit: the active document by default, `documents` (open tabs by id), `all_open`, and `file` (a FASTA or GenBank file — a genome, a transcriptome or a vector set, every record searched under its own name). Each hit reports where it is, the protospacer and PAM as read on their own strand, how many positions differ from the spacer and which ones (counted both from the 5' end and out from the PAM), whether any falls in the 12-base PAM-proximal seed, and the features it would cut through. For a 20-base spacer on a nuclease whose PAM is 3' of the protospacer, each hit also carries its MIT/Hsu score (Hsu et al. 2013) and the guide gets an aggregate specificity; where those weights don't apply the score is left out rather than stretched to fit, and the mismatch count and positions, which need no dataset, carry the answer. CFD is not computed and bulges are not searched, and the report says so. `searched` names the space: a specificity against one plasmid is not a genome-wide claim.",
+            offtargets,
+        )
+        .needs_document(false)
+        .menu("Experiments/CRISPR Off-Targets…")
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG"}))
+        .example(json!({"guide": "grEGFP", "max_mismatches": 3, "all_open": true}))
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "nuclease": "SpCas9", "max_mismatches": 4, "max_hits": 50})),
         CommandSpec::query(
             "crispr_guide_oligos",
             "Guide RNA Oligos",
@@ -779,4 +791,154 @@ fn crispr_edit(s: &mut Session, p: EditParams) -> Result<Value, CmdError> {
         "still_a_target": recut,
         "notes": notes,
     }))
+}
+
+/// Most records taken from one file as search space, so a huge multi-FASTA can't exhaust
+/// memory before the byte cap in [`snappiesnap_bio::crispr::offtarget::MAX_SPACE`] bites.
+const MAX_RECORDS: usize = 10_000;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OffTargetParams {
+    /// The guide to search for: a spacer sequence, or the name of a guide kept on the
+    /// construct.
+    guide: String,
+    /// Which nuclease (default SpCas9).
+    nuclease: Option<String>,
+    /// Positions that may differ from the spacer (default 4).
+    max_mismatches: Option<usize>,
+    /// Hits returned, fewest mismatches first (default 200).
+    max_hits: Option<usize>,
+    /// Open documents to search, by tab id. Left out with no `file`: the active document.
+    #[serde(default)]
+    documents: Vec<u64>,
+    /// Search every open document.
+    #[serde(default)]
+    all_open: bool,
+    /// A FASTA or GenBank file to search: a genome, a transcriptome, a vector set. Every
+    /// record in it is searched under its own name.
+    file: Option<String>,
+}
+
+/// The molecules a request wants searched, each under the name the report will show.
+fn space(s: &Session, p: &OffTargetParams) -> Result<Vec<(String, Molecule)>, CmdError> {
+    let mut out: Vec<(String, Molecule)> = Vec::new();
+    if p.all_open {
+        for d in s.documents() {
+            if let Some(doc) = s.document_by_id(d.id) {
+                out.push((doc.molecule.name().to_string(), doc.molecule.clone()));
+            }
+        }
+    } else {
+        for id in &p.documents {
+            let doc = s.document_by_id(*id).ok_or_else(|| {
+                CmdError::new(ErrorCode::NotFound, format!("no open document {id}"))
+                    .with_hint("`documents` lists the open documents and their ids")
+            })?;
+            out.push((doc.molecule.name().to_string(), doc.molecule.clone()));
+        }
+    }
+    if let Some(path) = p.file.as_deref() {
+        out.extend(records(s, path)?);
+    }
+    if out.is_empty() {
+        // Nothing named: the construct in front of the user is the honest default, and the
+        // report says that is all that was searched.
+        out.push((s.molecule()?.name().to_string(), s.molecule()?.clone()));
+    }
+    Ok(out)
+}
+
+/// Every record of a file as its own molecule. A multi-record FASTA is a genome or a vector
+/// set: searching only its first record would quietly miss most of the space.
+fn records(s: &Session, path: &str) -> Result<Vec<(String, Molecule)>, CmdError> {
+    let bytes = s
+        .platform()
+        .read(path)
+        .map_err(|e| CmdError::new(ErrorCode::Io, format!("cannot read {path}: {e}")))?;
+    if snappiesnap_io::Format::detect(path, &bytes) == Some(snappiesnap_io::Format::Fasta) {
+        let file = snappiesnap_formats::fasta::FastaFile::parse(&bytes)
+            .map_err(|e| CmdError::new(ErrorCode::InvalidInput, e.to_string()))?;
+        let mut out = Vec::new();
+        for (i, r) in file.records.iter().take(MAX_RECORDS).enumerate() {
+            let name = match r.name() {
+                "" => format!("{path} record {}", i + 1),
+                n => n.to_string(),
+            };
+            let Ok(seq) =
+                snappiesnap_doc::Seq::new(snappiesnap_doc::Alphabet::Dna, r.residues.clone())
+            else {
+                // Not DNA: a protein record in the file is simply not search space.
+                continue;
+            };
+            let Ok(m) =
+                snappiesnap_doc::Molecule::new(&name, seq, snappiesnap_doc::Topology::Linear)
+            else {
+                continue;
+            };
+            out.push((name, m));
+        }
+        if out.is_empty() {
+            return Err(CmdError::new(
+                ErrorCode::InvalidInput,
+                format!("{path} holds no DNA records to search"),
+            ));
+        }
+        return Ok(out);
+    }
+    let m = snappiesnap_io::import(path, &bytes)?.molecule;
+    Ok(vec![(m.name().to_string(), m)])
+}
+
+fn offtargets(s: &Session, p: OffTargetParams) -> Result<Value, CmdError> {
+    let n = pick(p.nuclease.as_deref())?;
+    // A guide kept on the construct in front of the user is looked up by name; otherwise the
+    // request carries the spacer itself, which is how a guide designed elsewhere is checked
+    // against a genome file.
+    let text: String = super::residue_bytes(&p.guide)
+        .iter()
+        .map(|b| b.to_ascii_uppercase() as char)
+        .collect();
+    let plain = !text.is_empty() && text.bytes().all(|b| b"ACGT".contains(&b));
+    let kept = s
+        .molecule()
+        .ok()
+        .and_then(|m| resolve_guides(m, n, std::slice::from_ref(&p.guide)).ok())
+        .and_then(|v| v.into_iter().next());
+    let (name, spacer) = match (kept, plain) {
+        (Some((name, c)), _) => (name, c.spacer),
+        (None, true) => (p.guide.clone(), text),
+        (None, false) => {
+            return Err(CmdError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "{} is neither a guide kept on this construct nor a spacer",
+                    p.guide
+                ),
+            )
+            .with_hint("crispr_guides designs guides; crispr_add_guide keeps one"));
+        }
+    };
+    let molecules = space(s, &p)?;
+    let targets: Vec<offtarget::Target<'_>> = molecules
+        .iter()
+        .map(|(name, m)| offtarget::Target {
+            name: name.as_str(),
+            molecule: m,
+        })
+        .collect();
+    let params = offtarget::Params {
+        max_mismatches: p.max_mismatches.unwrap_or(offtarget::DEFAULT_MISMATCHES),
+        max_hits: p.max_hits.unwrap_or(offtarget::DEFAULT_HITS),
+    };
+    let report = offtarget::search(&name, &spacer, n, &targets, &params).map_err(fail)?;
+    let mut value = serde_json::to_value(&report)
+        .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
+    if let Some(o) = value.as_object_mut() {
+        o.insert(
+            "searched".to_string(),
+            Value::String(offtarget::space_line(&report.space)),
+        );
+    }
+    Ok(value)
 }

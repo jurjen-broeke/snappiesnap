@@ -323,11 +323,11 @@ fn in_target(target: Option<Range>, cut: &CutSite, protospacer: Range, len: usiz
     }
 }
 
-fn is_acgt(b: u8) -> bool {
+pub(super) fn is_acgt(b: u8) -> bool {
     matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
 }
 
-fn revcomp(s: &[u8]) -> Vec<u8> {
+pub(super) fn revcomp(s: &[u8]) -> Vec<u8> {
     s.iter()
         .rev()
         .map(|&b| match b.to_ascii_uppercase() {
@@ -341,7 +341,7 @@ fn revcomp(s: &[u8]) -> Vec<u8> {
 }
 
 /// The range of `length` residues from `start`, wrapping on a circular molecule.
-fn span(start: usize, length: usize, len: usize, circular: bool) -> Option<Range> {
+pub(super) fn span(start: usize, length: usize, len: usize, circular: bool) -> Option<Range> {
     if len == 0 || length == 0 || length >= len || start >= len {
         return None;
     }
@@ -356,7 +356,7 @@ fn span(start: usize, length: usize, len: usize, circular: bool) -> Option<Range
 }
 
 /// The position `n` residues before `start`.
-fn back(start: usize, n: usize, len: usize, circular: bool) -> Option<usize> {
+pub(super) fn back(start: usize, n: usize, len: usize, circular: bool) -> Option<usize> {
     if n <= start {
         Some(start - n)
     } else if circular {
@@ -367,7 +367,7 @@ fn back(start: usize, n: usize, len: usize, circular: bool) -> Option<usize> {
 }
 
 /// The position just past a range's end.
-fn forward_of(r: Range, len: usize, circular: bool) -> Option<usize> {
+pub(super) fn forward_of(r: Range, len: usize, circular: bool) -> Option<usize> {
     if r.end < len {
         Some(r.end)
     } else if circular {
@@ -579,7 +579,7 @@ fn score(
 }
 
 /// Names of the features a range overlaps, in order, without repeats.
-fn overlapping(m: &Molecule, r: Range) -> Vec<&str> {
+pub(super) fn overlapping(m: &Molecule, r: Range) -> Vec<&str> {
     let len = m.len();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();

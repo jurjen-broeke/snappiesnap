@@ -4,6 +4,15 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.49.0 (2026-12-07)
+
+### Added
+
+- **Find where else a guide could cut, in a space you choose.** SnappieSnap ships no genomes and never will, so the search space is always yours to name: this construct, every open tab, or a FASTA or GenBank file you point at — a genome, a transcriptome or a vector set, with every record in it searched under its own name. Every answer prints what was actually searched beside the number, because a specificity measured against one plasmid is not a genome-wide claim.
+- **Each hit says what is wrong with it.** Where it is, the protospacer and PAM read on their own strand, how many positions differ from the spacer and *which* ones — counted both from the 5' end and outwards from the PAM — whether any falls in the twelve bases next to the PAM, where Cas9 tolerates a mismatch least, and the features it would cut through. In the CRISPR tab the differing bases are picked out in the protospacer, so you see them without counting.
+- **The MIT/Hsu score** (Hsu et al. 2013) for each hit, and an aggregate specificity for the guide, wherever the published weights apply: a 20-base spacer on a nuclease whose PAM sits 3' of the protospacer. Where they don't, the score is left out rather than stretched to fit, and the mismatch count and positions — which depend on no dataset at all — carry the answer. The CFD score is not computed and bulges are not searched; the report says both, so their absence is never read as a clean result.
+- **A truncated search gives no specificity.** When the hit list or the space is cut short, the number is withheld instead of flattering the guide with a partial sum.
+
 ## 0.48.0 (2026-12-07)
 
 ### Added
