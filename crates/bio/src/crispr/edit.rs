@@ -272,6 +272,16 @@ pub enum Repair {
         /// Bases gained at the break, 5'→3' on the top strand.
         insert: String,
     },
+    /// The deletion microhomology predicts, by its place in the ranked list of
+    /// [`super::mmej::patterns`].
+    Mmej {
+        /// Which predicted deletion: 0 is the one with the longest microhomology.
+        pattern: usize,
+        /// Shortest microhomology considered.
+        min_microhomology: usize,
+        /// How far either side of the break to look.
+        window: usize,
+    },
     /// Two breaks, and the stretch between them is lost.
     Excision,
     /// Homology-directed repair from a donor.
@@ -397,6 +407,63 @@ pub fn repair(
                 notes,
                 inserted: inserted_at,
             })
+        }
+        Repair::Mmej {
+            pattern,
+            min_microhomology,
+            window,
+        } => {
+            // Microhomology-mediated end joining is a deletion with endpoints the sequence
+            // chooses, so it is applied through the same path as any other indel.
+            let b = one(breaks)?;
+            let o = super::mmej::Options {
+                min_microhomology: *min_microhomology,
+                window: *window,
+                count: super::mmej::MAX_PATTERNS,
+            };
+            let found = super::mmej::patterns(m, b.at, &o)?;
+            let p = found.patterns.get(*pattern).ok_or_else(|| {
+                CrisprError::Invalid(match found.found {
+                    0 => format!(
+                        "no microhomology of {} bases or more within {} of the break at {}: \
+                         there is no deletion to predict here",
+                        found.min_microhomology,
+                        found.window,
+                        b.at + 1
+                    ),
+                    n => format!(
+                        "there are {n} predicted deletions, so there is no number {pattern}"
+                    ),
+                })
+            })?;
+            let (before, after, mh, length, frameshift) = (
+                p.delete_before,
+                p.delete_after,
+                p.microhomology.clone(),
+                p.deleted_length,
+                p.frameshift,
+            );
+            let mut outcome = self::repair(
+                m,
+                breaks,
+                &Repair::Indel {
+                    delete_before: before,
+                    delete_after: after,
+                    insert: String::new(),
+                },
+                donor,
+            )?;
+            outcome.description = format!(
+                "{length} bases lost between the two copies of {mh} at the break at {}{}",
+                b.at + 1,
+                if frameshift {
+                    ", shifting the reading frame"
+                } else {
+                    ", keeping the reading frame"
+                }
+            );
+            outcome.notes.extend(found.notes);
+            Ok(outcome)
         }
         Repair::Excision => {
             let (first, second) = two(breaks)?;
@@ -873,6 +940,97 @@ mod tests {
             })
             .collect();
         cut(m, n, &guides).unwrap()
+    }
+
+    /// A linear construct whose SpCas9 cut at 57 falls between two copies of TTACGTCA, one
+    /// ending at the cut and one starting nine bases past it.
+    fn microhomology_construct() -> Molecule {
+        mol(
+            "mh",
+            "TTAGTTGTGCCGCAGCGAAGTAGTGCTTGAAATATGCGACCAGCTGATCTTACGTCAACCAGGCCCTTACGTCACCCTAAGTAGGAGCGTATGCGCCCAGTAA",
+            Topology::Linear,
+        )
+    }
+
+    #[test]
+    fn microhomology_repair_applies_the_deletion_the_sequence_predicts() {
+        let m = microhomology_construct();
+        let n = lookup("SpCas9").unwrap();
+        let report = cut_at(&m, n, &["CAGCTGATCTTACGTCAACC"]);
+        assert_eq!(report.breaks.first().map(|b| b.at), Some(57));
+        let out = self::repair(
+            &m,
+            &report.breaks,
+            &Repair::Mmej {
+                pattern: 0,
+                min_microhomology: 6,
+                window: 40,
+            },
+            None,
+        )
+        .unwrap();
+        // The 17 bases between the end of the left copy and the end of the right one go,
+        // keeping one copy of TTACGTCA.
+        assert_eq!(text(&out.part).len(), 103 - 17);
+        assert_eq!(
+            text(&out.part),
+            "TTAGTTGTGCCGCAGCGAAGTAGTGCTTGAAATATGCGACCAGCTGATCTTACGTCACCCTAAGTAGGAGCGTATGCGCCCAGTAA"
+        );
+        assert!(
+            out.description.contains("17 bases lost"),
+            "{}",
+            out.description
+        );
+        assert!(out.description.contains("TTACGTCA"), "{}", out.description);
+        assert!(
+            out.description.contains("shifting the reading frame"),
+            "{}",
+            out.description
+        );
+        assert!(
+            out.notes.iter().any(|n| n.contains("not a guarantee")),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    #[test]
+    fn microhomology_repair_refuses_a_pattern_that_was_not_predicted() {
+        let m = microhomology_construct();
+        let n = lookup("SpCas9").unwrap();
+        let report = cut_at(&m, n, &["CAGCTGATCTTACGTCAACC"]);
+        let out_of_range = self::repair(
+            &m,
+            &report.breaks,
+            &Repair::Mmej {
+                pattern: 9_999,
+                min_microhomology: 6,
+                window: 40,
+            },
+            None,
+        );
+        assert!(
+            matches!(out_of_range, Err(CrisprError::Invalid(_))),
+            "{out_of_range:?}"
+        );
+        // And where there is no microhomology at all, it says that rather than deleting
+        // something arbitrary.
+        let none = self::repair(
+            &m,
+            &report.breaks,
+            &Repair::Mmej {
+                pattern: 0,
+                min_microhomology: 20,
+                window: 40,
+            },
+            None,
+        );
+        match none {
+            Err(CrisprError::Invalid(e)) => {
+                assert!(e.contains("no microhomology"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Reverse complement, for building a reverse-strand target in a test.

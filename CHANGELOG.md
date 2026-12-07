@@ -4,6 +4,15 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.50.0 (2026-12-07)
+
+### Added
+
+- **See what end joining will probably leave before you order the oligos.** When a break is resected, two identical short stretches flanking it can anneal and the DNA between them is lost — which is why clones from one guide so often carry the *same* deletion. The new panel lists each predicted deletion with its microhomology, how much is lost, how long the product would be, and whether the reading frame shifts. For a knockout that last column is the whole question, and `frameshift_share` answers it for the guide as a whole.
+- **Carry a predicted deletion through into a product.** Press Simulate on any row (or use `crispr_edit` with a repair of kind `mmej`) and the construct opens as a new document with the deletion applied and the edit in its construction history, just like any other repair.
+- **One annealing event, one row.** Sliding both copies of a repeat a base towards the break describes the same event and gives an identical product; only the longest member of each is listed, so the table shows the handful of real outcomes instead of dozens of restatements of them.
+- **No efficiency score is invented.** The published scoring equation could not be checked against its source, and a number made up here would be read as a prediction of which deletion you will get. The rows are ranked by what the mechanism itself says matters — a longer microhomology, and less resection — and the report says plainly that these are predictions about a repair pathway, not a guarantee.
+
 ## 0.49.0 (2026-12-07)
 
 ### Added

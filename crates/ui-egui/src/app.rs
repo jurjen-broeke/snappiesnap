@@ -3548,7 +3548,9 @@ impl App {
         let edit = crate::crispr_view::show_edit(ui, &t, &self.session, &mut self.crispr);
         ui.separator();
         let checked = crate::crispr_view::show_offtargets(ui, &t, &self.session, &mut self.crispr);
-        match action.or(edit).or(checked) {
+        ui.separator();
+        let joined = crate::crispr_view::show_deletions(ui, &t, &self.session, &mut self.crispr);
+        match action.or(edit).or(checked).or(joined) {
             Some(CrisprAction::Design(params)) => {
                 let answer = self
                     .session
@@ -3564,6 +3566,13 @@ impl App {
                 self.run("crispr_add_guide", params);
             }
             Some(CrisprAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(CrisprAction::Deletions(params)) => {
+                let answer = self
+                    .session
+                    .execute("crispr_mmej", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_deletions(answer);
+            }
             Some(CrisprAction::OffTargets(params)) => {
                 let answer = self
                     .session

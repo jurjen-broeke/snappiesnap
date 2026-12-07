@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use snappiesnap_bio::cloning::assemble;
 use snappiesnap_bio::crispr::edit::DEFAULT_MIN_ARM;
 use snappiesnap_bio::crispr::guide::{Options, OrderFormat, order, suggested_name};
+use snappiesnap_bio::crispr::mmej;
 use snappiesnap_bio::crispr::nuclease::{self, Nuclease};
 use snappiesnap_bio::crispr::offtarget;
 use snappiesnap_bio::crispr::{
@@ -79,7 +80,17 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .menu("Experiments/Simulate CRISPR Edit…")
         .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "precise"}}))
         .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "indel", "delete_before": 0, "delete_after": 4, "insert": ""}}))
-        .example(json!({"guides": ["grEGFP"], "repair": {"kind": "hdr", "document": 2, "min_arm": 30}, "name": "knock-in"})),
+        .example(json!({"guides": ["grEGFP"], "repair": {"kind": "hdr", "document": 2, "min_arm": 30}, "name": "knock-in"}))
+        .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "mmej", "pattern": 0, "min_microhomology": 2}})),
+        CommandSpec::query(
+            "crispr_mmej",
+            "Predicted End-Joining Deletions",
+            "The deletions microhomology makes likely at a guide's break. When a break is resected, two identical short stretches flanking it can anneal, and the DNA between them plus one copy is lost — which is why clones from one guide so often carry the same deletion (Bae et al. 2014). Each pattern reports the repeated sequence, how long it is, what is lost, how long the product would be and whether the deletion shifts the reading frame; `frameshift_share` is the share of patterns found that do, which is what makes one guide a better knockout than another. Patterns are ranked by microhomology length and then by how little resection they need. No efficiency score is given: the published scoring equation could not be checked, and an invented number would be read as a prediction of which deletion you will get. Apply one with crispr_edit and `repair` of kind `mmej`.",
+            crispr_mmej,
+        )
+        .menu("Experiments/Predicted End-Joining Deletions…")
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG"}))
+        .example(json!({"guide": "grEGFP", "min_microhomology": 2, "window": 25, "count": 10})),
         CommandSpec::query(
             "crispr_offtargets",
             "CRISPR Off-Targets",
@@ -625,6 +636,17 @@ enum RepairParams {
         #[serde(default)]
         insert: String,
     },
+    /// The deletion microhomology predicts, by its place in the list crispr_mmej gives.
+    Mmej {
+        /// Which predicted deletion: 0 (the default) is the one with the longest
+        /// microhomology.
+        #[serde(default)]
+        pattern: usize,
+        /// Shortest microhomology considered (default 3).
+        min_microhomology: Option<usize>,
+        /// How far either side of the break to look (default 40).
+        window: Option<usize>,
+    },
     /// Two guides, and the stretch between them is lost.
     Excision,
     /// Homology-directed repair from a donor.
@@ -681,6 +703,15 @@ fn crispr_edit(s: &mut Session, p: EditParams) -> Result<Value, CmdError> {
             delete_before: *delete_before,
             delete_after: *delete_after,
             insert: insert.clone(),
+        },
+        RepairParams::Mmej {
+            pattern,
+            min_microhomology,
+            window,
+        } => Repair::Mmej {
+            pattern: *pattern,
+            min_microhomology: min_microhomology.unwrap_or(mmej::DEFAULT_MIN_MICROHOMOLOGY),
+            window: window.unwrap_or(mmej::DEFAULT_WINDOW),
         },
         RepairParams::Excision => Repair::Excision,
         RepairParams::Hdr { min_arm, .. } => Repair::Hdr {
@@ -939,6 +970,58 @@ fn offtargets(s: &Session, p: OffTargetParams) -> Result<Value, CmdError> {
             "searched".to_string(),
             Value::String(offtarget::space_line(&report.space)),
         );
+    }
+    Ok(value)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MmejParams {
+    /// The guide whose break to predict for: a spacer sequence, or the name of a guide kept on
+    /// the construct.
+    guide: String,
+    /// Which nuclease (default SpCas9).
+    nuclease: Option<String>,
+    /// Shortest microhomology to report (default 3).
+    min_microhomology: Option<usize>,
+    /// How far either side of the break to look (default 40).
+    window: Option<usize>,
+    /// Patterns returned, best first (default 50).
+    count: Option<usize>,
+}
+
+fn crispr_mmej(s: &Session, p: MmejParams) -> Result<Value, CmdError> {
+    let n = pick(p.nuclease.as_deref())?;
+    let m = s.molecule()?;
+    let resolved = resolve_guides(m, n, std::slice::from_ref(&p.guide))?;
+    let (name, candidate) = resolved
+        .into_iter()
+        .next()
+        .ok_or_else(|| CmdError::invalid_params("name a guide"))?;
+    let guides = [Guide {
+        name: name.clone(),
+        candidate: &candidate,
+    }];
+    let report = cut(m, n, &guides).map_err(fail)?;
+    let b = report.breaks.first().ok_or_else(|| {
+        CmdError::new(
+            ErrorCode::InvalidInput,
+            format!("{name} makes no double-strand break on this construct"),
+        )
+        .with_hint("a lone nickase nicks one strand; end joining needs a break")
+    })?;
+    let o = mmej::Options {
+        min_microhomology: p
+            .min_microhomology
+            .unwrap_or(mmej::DEFAULT_MIN_MICROHOMOLOGY),
+        window: p.window.unwrap_or(mmej::DEFAULT_WINDOW),
+        count: p.count.unwrap_or(50),
+    };
+    let found = mmej::patterns(m, b.at, &o).map_err(fail)?;
+    let mut value = serde_json::to_value(&found)
+        .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("guide".to_string(), Value::String(name));
     }
     Ok(value)
 }

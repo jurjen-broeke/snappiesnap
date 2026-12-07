@@ -28,6 +28,31 @@ pub enum CrisprAction {
     Edit(Value),
     /// Search for off-targets: `crispr_offtargets` params.
     OffTargets(Value),
+    /// Predict the deletions end joining makes likely: `crispr_mmej` params.
+    Deletions(Value),
+}
+
+/// One deletion end joining makes likely, as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownPattern {
+    pub microhomology: String,
+    pub length: usize,
+    pub deleted: Range,
+    pub deleted_length: usize,
+    pub frameshift: bool,
+    pub product_length: usize,
+}
+
+/// What one end-joining prediction found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deletions {
+    pub guide: String,
+    pub at: usize,
+    pub patterns: Vec<ShownPattern>,
+    pub found: usize,
+    pub frameshifting: usize,
+    pub frameshift_share: Option<f64>,
+    pub notes: Vec<String>,
 }
 
 /// One place a guide could cut, as shown.
@@ -164,6 +189,14 @@ pub struct CrisprState {
     pub ot_all_open: bool,
     /// What the last off-target search found.
     pub off_targets: Option<Result<OffTargets, String>>,
+    /// The guide the end-joining prediction is for, by name.
+    pub joining: Option<String>,
+    /// Shortest microhomology reported.
+    pub min_microhomology: usize,
+    /// How far either side of the break to look.
+    pub mmej_window: usize,
+    /// What the last end-joining prediction found.
+    pub deletions: Option<Result<Deletions, String>>,
 }
 
 impl Default for CrisprState {
@@ -190,6 +223,10 @@ impl Default for CrisprState {
             ot_mismatches: 3,
             ot_all_open: false,
             off_targets: None,
+            joining: None,
+            min_microhomology: 3,
+            mmej_window: 40,
+            deletions: None,
         }
     }
 }
@@ -288,6 +325,55 @@ impl CrisprState {
         }));
     }
 
+    /// The `crispr_mmej` params for the guide chosen.
+    pub fn mmej_params(&self) -> Value {
+        json!({
+            "guide": self.joining.clone().unwrap_or_default(),
+            "nuclease": self.nuclease,
+            "min_microhomology": self.min_microhomology,
+            "window": self.mmej_window,
+            // Enough to choose from without burying the panel; the command gives more.
+            "count": 20,
+        })
+    }
+
+    /// The `crispr_edit` params that apply one predicted deletion.
+    pub fn mmej_edit_params(&self, pattern: usize) -> Value {
+        json!({
+            "guides": [self.joining.clone().unwrap_or_default()],
+            "nuclease": self.nuclease,
+            "repair": {
+                "kind": "mmej",
+                "pattern": pattern,
+                "min_microhomology": self.min_microhomology,
+                "window": self.mmej_window,
+            },
+        })
+    }
+
+    /// Keep what `crispr_mmej` answered.
+    pub fn set_deletions(&mut self, answer: Result<Value, String>) {
+        self.deletions = Some(answer.map(|v| {
+            Deletions {
+                guide: v
+                    .get("guide")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                at: v.get("at").and_then(Value::as_u64).unwrap_or(0) as usize,
+                found: v.get("found").and_then(Value::as_u64).unwrap_or(0) as usize,
+                frameshifting: v.get("frameshifting").and_then(Value::as_u64).unwrap_or(0) as usize,
+                frameshift_share: v.get("frameshift_share").and_then(Value::as_f64),
+                notes: strings(v.get("notes")),
+                patterns: v
+                    .get("patterns")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_pattern).collect())
+                    .unwrap_or_default(),
+            }
+        }));
+    }
+
     /// The `crispr_guides` params, looking in `target` when there is one.
     pub fn params(&self, target: Option<Range>) -> Value {
         let avoid: Vec<String> = self
@@ -331,6 +417,20 @@ impl CrisprState {
             }
         }
     }
+}
+
+fn parse_pattern(v: &Value) -> Option<ShownPattern> {
+    Some(ShownPattern {
+        microhomology: v.get("microhomology")?.as_str()?.to_string(),
+        length: v.get("length")?.as_u64()? as usize,
+        deleted: serde_json::from_value(v.get("deleted")?.clone()).ok()?,
+        deleted_length: v.get("deleted_length")?.as_u64()? as usize,
+        frameshift: v
+            .get("frameshift")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        product_length: v.get("product_length")?.as_u64()? as usize,
+    })
 }
 
 fn parse_hit(v: &Value) -> Option<ShownHit> {
@@ -586,6 +686,127 @@ pub fn show_edit(
         }
         Some(Err(e)) => {
             ui.label(RichText::new(e).color(t.error));
+        }
+        None => {}
+    }
+    action
+}
+
+/// The end-joining block: the deletions microhomology makes likely at a guide's break, and a
+/// button to carry each one through into a product.
+pub fn show_deletions(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let kept = kept_guides(session);
+    ui.label(RichText::new("What will end joining leave?").strong());
+    if kept.is_empty() {
+        ui.label(
+            RichText::new(
+                "Keep a guide first: design one above and press Keep. A break heals into the \
+                 deletion the sequence around it makes likely.",
+            )
+            .small()
+            .color(t.text_muted),
+        );
+        return None;
+    }
+    if !state.joining.as_ref().is_some_and(|c| kept.contains(c)) {
+        state.joining = kept.first().cloned();
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Break made by");
+        egui::ComboBox::from_id_salt("crispr-joining")
+            .selected_text(state.joining.clone().unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for g in &kept {
+                    ui.selectable_value(&mut state.joining, Some(g.clone()), g);
+                }
+            });
+        ui.label("microhomology of at least");
+        ui.add(
+            egui::DragValue::new(&mut state.min_microhomology)
+                .range(2..=40)
+                .suffix(" bp"),
+        )
+        .on_hover_text(
+            "Two bases pair by chance; three is where a pattern starts to mean something",
+        );
+        ui.label("within");
+        ui.add(
+            egui::DragValue::new(&mut state.mmej_window)
+                .range(2..=500)
+                .suffix(" bp"),
+        )
+        .on_hover_text("How far either side of the break to look");
+        if ui
+            .add_enabled(state.joining.is_some(), egui::Button::new("Predict"))
+            .clicked()
+        {
+            action = Some(CrisprAction::Deletions(state.mmej_params()));
+        }
+    });
+    match &state.deletions {
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(t.error));
+        }
+        Some(Ok(d)) => {
+            let line = match d.frameshift_share {
+                Some(share) => format!(
+                    "{} of {} predicted deletions shift the reading frame ({} %) at the break \
+                     after base {}.",
+                    d.frameshifting,
+                    d.found,
+                    round1(share),
+                    d.at
+                ),
+                None => format!("no microhomology near the break after base {}.", d.at),
+            };
+            ui.label(RichText::new(line).strong());
+            let mut chosen = None;
+            egui::Grid::new("crispr-deletions")
+                .striped(true)
+                .num_columns(6)
+                .spacing(vec2(14.0, 4.0))
+                .show(ui, |ui| {
+                    for h in ["Microhomology", "Lost", "Bases", "Frame", "Product", ""] {
+                        ui.label(RichText::new(h).small().color(t.text_muted));
+                    }
+                    ui.end_row();
+                    for (i, p) in d.patterns.iter().enumerate() {
+                        ui.label(RichText::new(&p.microhomology).monospace().small());
+                        let at = format!("{}..{}", p.deleted.start + 1, p.deleted.end);
+                        if ui
+                            .add(egui::Label::new(RichText::new(at).small()).sense(Sense::click()))
+                            .on_hover_text("Click to select what would be lost")
+                            .clicked()
+                        {
+                            chosen = Some(CrisprAction::Select(p.deleted));
+                        }
+                        ui.label(RichText::new(format!("{}", p.deleted_length)).small());
+                        ui.label(
+                            RichText::new(if p.frameshift { "shifted" } else { "kept" })
+                                .small()
+                                .color(if p.frameshift { t.text } else { t.text_muted }),
+                        )
+                        .on_hover_text(
+                            "A deletion that is not a multiple of three shifts the reading \
+                             frame, which is what a knockout wants",
+                        );
+                        ui.label(RichText::new(format!("{} bp", p.product_length)).small());
+                        if ui.small_button("Simulate").clicked() {
+                            chosen = Some(CrisprAction::Edit(state.mmej_edit_params(i)));
+                        }
+                        ui.end_row();
+                    }
+                });
+            for n in &d.notes {
+                ui.label(RichText::new(n).small().color(t.text_muted));
+            }
+            action = action.or(chosen);
         }
         None => {}
     }
@@ -1048,6 +1269,53 @@ mod tests {
     }
 
     #[test]
+    fn mmej_params_and_answers_follow_the_panel() {
+        let mut s = CrisprState {
+            joining: Some("grEGFP".into()),
+            min_microhomology: 4,
+            mmej_window: 25,
+            ..CrisprState::default()
+        };
+        let p = s.mmej_params();
+        assert_eq!(p["guide"], "grEGFP");
+        assert_eq!(p["min_microhomology"], 4);
+        assert_eq!(p["window"], 25);
+        // Applying one carries the same settings, so the pattern numbering still means the
+        // same thing as the row the user clicked.
+        let e = s.mmej_edit_params(2);
+        assert_eq!(e["guides"], json!(["grEGFP"]));
+        assert_eq!(e["repair"]["kind"], "mmej");
+        assert_eq!(e["repair"]["pattern"], 2);
+        assert_eq!(e["repair"]["min_microhomology"], 4);
+        assert_eq!(e["repair"]["window"], 25);
+
+        s.set_deletions(Ok(json!({
+            "guide": "grEGFP", "at": 57, "found": 4, "frameshifting": 3,
+            "frameshift_share": 75.0, "notes": ["not a guarantee"],
+            "patterns": [{
+                "microhomology": "CTTACGTCA", "length": 9,
+                "deleted": {"start": 57, "end": 74}, "deleted_length": 17,
+                "delete_before": 0, "delete_after": 17,
+                "frameshift": true, "product_length": 86
+            }]
+        })));
+        let Some(Ok(d)) = &s.deletions else {
+            panic!("{:?}", s.deletions)
+        };
+        assert_eq!(d.at, 57);
+        assert_eq!(d.found, 4);
+        assert_eq!(d.frameshifting, 3);
+        assert_eq!(d.frameshift_share, Some(75.0));
+        assert_eq!(d.patterns.len(), 1);
+        assert_eq!(d.patterns[0].microhomology, "CTTACGTCA");
+        assert_eq!(d.patterns[0].deleted, Range::new(57, 74));
+        assert!(d.patterns[0].frameshift);
+
+        s.set_deletions(Err("no".into()));
+        assert!(s.deletions.unwrap().is_err());
+    }
+
+    #[test]
     fn offtarget_params_and_answers_follow_the_panel() {
         let mut s = CrisprState {
             checking: Some("grEGFP".into()),
@@ -1189,9 +1457,20 @@ mod tests {
             "{:?}",
             state.off_targets
         );
+        state.joining = state.checking.clone();
+        state.min_microhomology = 3;
+        let answer = session
+            .execute("crispr_mmej", state.mmej_params())
+            .map_err(|e| e.message);
+        state.set_deletions(answer);
+        assert!(
+            matches!(&state.deletions, Some(Ok(d)) if !d.patterns.is_empty()),
+            "{:?}",
+            state.deletions
+        );
         let image = crate::offscreen::render(
             1400,
-            760,
+            1000,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {
@@ -1201,6 +1480,8 @@ mod tests {
                     show_edit(ui, &t, &session, &mut state);
                     ui.separator();
                     show_offtargets(ui, &t, &session, &mut state);
+                    ui.separator();
+                    show_deletions(ui, &t, &session, &mut state);
                 });
             },
         )
