@@ -82,7 +82,24 @@ fn states() -> Vec<(&'static str, Session)> {
                 qualifiers: vec![],
             })
             .unwrap();
-            with(m)
+            // One guide kept on the construct, so the commands that take a guide by name
+            // have a name to find.
+            let mut s = with(m);
+            s.execute(
+                "crispr_add_guide",
+                json!({"spacer": "GCATCAGTACGTGCATTCAG", "name": "grEGFP"}),
+            )
+            .unwrap();
+            // A donor with 44 and 33 bases of homology either side of that guide's cut,
+            // so the knock-in example has a second tab to repair from.
+            s.open_document(Document::new(mol(
+                "TGGACTACAATACTACAATACTACAATGCATCAGTACGTGCATTTTCGAATTCGAACAGAGGACTACAATACTACAATACTACAATGTC",
+                Alphabet::Dna,
+                Topology::Linear,
+            )));
+            // The construct stays the active tab; the donor is just open beside it.
+            s.execute("switch_document", json!({"index": 0})).unwrap();
+            s
         }),
         (
             "protein",

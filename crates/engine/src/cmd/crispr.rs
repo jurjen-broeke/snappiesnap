@@ -4,16 +4,24 @@
 //! travels into GenBank, EMBL and `.dna` files, follows sequence edits, and is renamed with
 //! `update_feature` like anything else. Its name starts with `gr`
 //! ([`snappiesnap_bio::crispr::NAME_PREFIX`]).
+//!
+//! Cutting and repairing produce a new construct, as cloning does, with the edit in its
+//! construction history: the open document is never changed behind the user's back.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use snappiesnap_bio::cloning::assemble;
+use snappiesnap_bio::crispr::edit::DEFAULT_MIN_ARM;
 use snappiesnap_bio::crispr::guide::{Options, OrderFormat, order, suggested_name};
 use snappiesnap_bio::crispr::nuclease::{self, Nuclease};
-use snappiesnap_bio::crispr::{Candidate, CrisprError, FEATURE_KIND, candidates};
+use snappiesnap_bio::crispr::{
+    Candidate, CrisprError, CutReport, FEATURE_KIND, Guide, Repair, candidates, cut, repair,
+    still_a_target,
+};
 use snappiesnap_bio::enzymes::Enzyme;
-use snappiesnap_doc::{NewFeature, Qualifier, Range, Segment};
+use snappiesnap_doc::{HistoryNode, NewFeature, Qualifier, Range, Segment, Strand};
 
 use crate::{CmdError, CommandSpec, ErrorCode, Session};
 
@@ -51,7 +59,26 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         )
         .menu("Experiments/Add Guide RNA…")
         .example(json!({"spacer": "GTCAGACTGATCGTACGGAT"}))
-        .example(json!({"spacer": "GTCAGACTGATCGTACGGAT", "nuclease": "SpCas9", "name": "grEGFP"})),
+        .example(json!({"spacer": "GTCAGACTGATCGTACGGAT", "nuclease": "SpCas9", "name": "grOrigin"})),
+        CommandSpec::query(
+            "crispr_cut",
+            "CRISPR Cut",
+            "Where the guides break the open construct, and what that leaves. `guides` are spacer sequences or the names of guides kept on the construct. Each break reports the guides that made it, where each strand is cut (as the number of residues before the cut) and what overhang that leaves; the fragments report their length, their two ends and the features on them, exactly as a restriction digest does, because a nuclease break and an enzyme cut are the same thing. A nickase gives a break only where a second nickase cuts the other strand close by; on its own it is reported under `lone_nicks` and the molecule stays whole. Nothing is changed: use crispr_edit to make the product.",
+            crispr_cut,
+        )
+        .menu("Experiments/CRISPR Cut…")
+        .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"]}))
+        .example(json!({"guides": ["grEGFP"], "nuclease": "SpCas9"})),
+        CommandSpec::session(
+            "crispr_edit",
+            "Simulate CRISPR Edit",
+            "Cut the open construct with `guides` and repair the break, opening the product as a new construct with the edit in its construction history. `repair` says how: `precise` rejoins the break exactly (the control, and still a target); `indel` applies a stated deletion and insertion at the break, which is how to record what sequencing actually showed in a clone; `excision` needs two guides and loses the stretch between them; `hdr` knocks in a donor (an open document or a file). The donor's homology arms are found by matching its two ends against the construct, not taken on trust: a donor with arms shorter than `min_arm`, arms that match in more than one place, or that doesn't reach the break is refused with the reason. The product says whether the nuclease would cut it again, which is the usual reason a knock-in doesn't stick. Where the break leaves an overhang, the deletion and excision products join the top-strand cut positions and a note says the real product may differ by the overhang.",
+            crispr_edit,
+        )
+        .menu("Experiments/Simulate CRISPR Edit…")
+        .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "precise"}}))
+        .example(json!({"guides": ["GCATCAGTACGTGCATTCAG"], "repair": {"kind": "indel", "delete_before": 0, "delete_after": 4, "insert": ""}}))
+        .example(json!({"guides": ["grEGFP"], "repair": {"kind": "hdr", "document": 2, "min_arm": 30}, "name": "knock-in"})),
         CommandSpec::query(
             "crispr_guide_oligos",
             "Guide RNA Oligos",
@@ -69,6 +96,7 @@ fn fail(e: CrisprError) -> CmdError {
     match e {
         CrisprError::Unsupported(_) => CmdError::new(ErrorCode::Unsupported, e.to_string()),
         CrisprError::Seq(e) => CmdError::from(e),
+        CrisprError::Doc(e) => CmdError::from(e),
         CrisprError::Invalid(_) | CrisprError::Nuclease(_) => {
             CmdError::new(ErrorCode::InvalidInput, e.to_string())
         }
@@ -413,5 +441,342 @@ fn oligos(_s: &Session, p: OligoParams) -> Result<Value, CmdError> {
         "reverse": o.reverse,
         "guide": o.guide,
         "notes": o.notes,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Cutting and repairing
+// ---------------------------------------------------------------------------
+
+/// The guides a request names: each is a spacer sequence, or the name of a guide already kept
+/// on the construct (whose protospacer says what its spacer is).
+fn resolve_guides(
+    m: &snappiesnap_doc::Molecule,
+    n: &Nuclease,
+    names: &[String],
+) -> Result<Vec<(String, Candidate)>, CmdError> {
+    if names.is_empty() {
+        return Err(CmdError::invalid_params("name at least one guide"));
+    }
+    let mut wanted: Vec<(String, String)> = Vec::new(); // (name, spacer)
+    for entry in names {
+        let text: String = super::residue_bytes(entry)
+            .iter()
+            .map(|b| b.to_ascii_uppercase() as char)
+            .collect();
+        let feature = m.features().iter().find(|f| {
+            f.kind == FEATURE_KIND && (f.name == *entry || f.name.eq_ignore_ascii_case(entry))
+        });
+        match feature {
+            Some(f) => {
+                let Some(seg) = f.segments.first() else {
+                    return Err(CmdError::invalid_params(format!(
+                        "the guide {entry} has no position on this construct"
+                    )));
+                };
+                let bases = m.residues(seg.range)?;
+                let spacer = if f.strand == Strand::Reverse {
+                    revcomp_text(&bases)
+                } else {
+                    String::from_utf8_lossy(&bases).to_ascii_uppercase()
+                };
+                wanted.push((f.name.clone(), spacer));
+            }
+            None if !text.is_empty() && text.bytes().all(|b| b"ACGT".contains(&b)) => {
+                wanted.push((entry.clone(), text));
+            }
+            None => {
+                return Err(CmdError::new(
+                    ErrorCode::NotFound,
+                    format!("{entry} is neither a guide kept on this construct nor a spacer"),
+                )
+                .with_hint("crispr_guides designs guides; crispr_add_guide keeps one"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, spacer) in wanted {
+        let o = Options {
+            spacer_len: Some(spacer.chars().count()),
+            count: snappiesnap_bio::crispr::guide::MAX_COUNT,
+            u6: false,
+            ..Options::default()
+        };
+        let report = candidates(m, n, &o).map_err(fail)?;
+        let found: Vec<&Candidate> = report
+            .candidates
+            .iter()
+            .filter(|c| c.spacer == spacer)
+            .collect();
+        match found.as_slice() {
+            [one] => out.push((name, (*one).clone())),
+            [] => {
+                return Err(CmdError::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "{name} ({spacer}) isn't a {} target in this construct: no PAM ({}) \
+                         beside it",
+                        n.name, n.pam
+                    ),
+                )
+                .with_hint("check the nuclease: a guide designed for one does not fit another"));
+            }
+            several => {
+                return Err(CmdError::invalid_params(format!(
+                    "{name} ({spacer}) occurs {} times in this construct, so where it cuts is \
+                     ambiguous",
+                    several.len()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn revcomp_text(bases: &[u8]) -> String {
+    bases
+        .iter()
+        .rev()
+        .map(|b| match b.to_ascii_uppercase() {
+            b'A' => 'T',
+            b'T' => 'A',
+            b'C' => 'G',
+            b'G' => 'C',
+            other => other as char,
+        })
+        .collect()
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CutParams {
+    /// The guides to cut with: spacer sequences, or the names of guides kept on the construct.
+    guides: Vec<String>,
+    /// Which nuclease (default SpCas9).
+    nuclease: Option<String>,
+}
+
+fn report_json(r: &CutReport) -> Value {
+    let breaks: Vec<Value> = r
+        .breaks
+        .iter()
+        .map(|b| {
+            json!({
+                "guides": b.guides,
+                "at": b.at,
+                "cut": b.cut,
+                "protospacers": b.protospacers,
+                "strands": b.strands,
+            })
+        })
+        .collect();
+    json!({
+        "nuclease": r.nuclease,
+        "breaks": breaks,
+        "lone_nicks": r.lone_nicks,
+        "fragments": r.fragments,
+        "linearised": r.linearised,
+        "notes": r.notes,
+    })
+}
+
+fn crispr_cut(s: &Session, p: CutParams) -> Result<Value, CmdError> {
+    let n = pick(p.nuclease.as_deref())?;
+    let m = s.molecule()?;
+    let resolved = resolve_guides(m, n, &p.guides)?;
+    let guides: Vec<Guide<'_>> = resolved
+        .iter()
+        .map(|(name, c)| Guide {
+            name: name.clone(),
+            candidate: c,
+        })
+        .collect();
+    let report = cut(m, n, &guides).map_err(fail)?;
+    Ok(report_json(&report))
+}
+
+/// How the break is repaired, as a command parameter.
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RepairParams {
+    /// Rejoined exactly as it was: the control, and still a target.
+    Precise,
+    /// A deletion and an insertion at the break, as sequencing showed them.
+    Indel {
+        /// Bases lost before the break (towards the start of the molecule).
+        #[serde(default)]
+        delete_before: usize,
+        /// Bases lost after it.
+        #[serde(default)]
+        delete_after: usize,
+        /// Bases gained at the break, 5'→3' on the top strand.
+        #[serde(default)]
+        insert: String,
+    },
+    /// Two guides, and the stretch between them is lost.
+    Excision,
+    /// Homology-directed repair from a donor.
+    Hdr {
+        /// The donor, as an open document's id.
+        document: Option<u64>,
+        /// The donor, as a file.
+        file: Option<String>,
+        /// Shortest homology arm accepted (default 20).
+        min_arm: Option<usize>,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EditParams {
+    /// The guides to cut with: spacer sequences, or the names of guides kept on the construct.
+    guides: Vec<String>,
+    /// Which nuclease (default SpCas9).
+    nuclease: Option<String>,
+    repair: RepairParams,
+    /// A name for the product (default: the construct's name and what was done).
+    name: Option<String>,
+}
+
+fn crispr_edit(s: &mut Session, p: EditParams) -> Result<Value, CmdError> {
+    let n = pick(p.nuclease.as_deref())?;
+    let donor = match &p.repair {
+        RepairParams::Hdr { document, file, .. } => Some(super::cloning::load_source(
+            s,
+            file.as_deref(),
+            *document,
+            "the donor",
+        )?),
+        _ => None,
+    };
+    let m = s.molecule()?.clone();
+    let resolved = resolve_guides(&m, n, &p.guides)?;
+    let guides: Vec<Guide<'_>> = resolved
+        .iter()
+        .map(|(name, c)| Guide {
+            name: name.clone(),
+            candidate: c,
+        })
+        .collect();
+    let report = cut(&m, n, &guides).map_err(fail)?;
+    let how = match &p.repair {
+        RepairParams::Precise => Repair::Precise,
+        RepairParams::Indel {
+            delete_before,
+            delete_after,
+            insert,
+        } => Repair::Indel {
+            delete_before: *delete_before,
+            delete_after: *delete_after,
+            insert: insert.clone(),
+        },
+        RepairParams::Excision => Repair::Excision,
+        RepairParams::Hdr { min_arm, .. } => Repair::Hdr {
+            min_arm: min_arm.unwrap_or(DEFAULT_MIN_ARM),
+        },
+    };
+    let outcome = repair(&m, &report.breaks, &how, donor.as_ref()).map_err(fail)?;
+    let name = p
+        .name
+        .unwrap_or_else(|| format!("{} edited", m.name()))
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let mut product = assemble(std::slice::from_ref(&outcome.part), outcome.topology, &name)?;
+    // The history operation is one the interchange formats already know, so a file we write
+    // opens elsewhere; what CRISPR did is in the details.
+    let operation = match (&how, &outcome.inserted) {
+        (Repair::Precise, _) => "replace",
+        (Repair::Excision, _) => "remove",
+        (Repair::Indel { insert, .. }, _) if insert.is_empty() => "remove",
+        (
+            Repair::Indel {
+                delete_before,
+                delete_after,
+                ..
+            },
+            _,
+        ) if *delete_before == 0 && *delete_after == 0 => "insert",
+        _ => "replace",
+    };
+    let guide_names: Vec<String> = resolved.iter().map(|(name, _)| name.clone()).collect();
+    let details = format!(
+        "CRISPR with {} and {}: {}",
+        n.name,
+        guide_names.join(", "),
+        outcome.description
+    );
+    let mut inputs = vec![HistoryNode::input(&m)];
+    let mut summaries = vec![super::cloning::summary(
+        "replace",
+        &[(
+            "val1",
+            report.breaks.first().map_or(0, |b| b.at).to_string(),
+        )],
+    )];
+    if let Some(d) = &donor {
+        inputs.push(HistoryNode::input(d));
+        summaries.push(super::cloning::summary(
+            "overlapAndInsert",
+            &[
+                ("val1", "0".to_string()),
+                ("val2", d.len().saturating_sub(1).to_string()),
+            ],
+        ));
+    }
+    super::cloning::record(&mut product, operation, &details, inputs, summaries)?;
+    // Annotate what was knocked in, so the product says where the new sequence is.
+    if let (Some(r), true) = (outcome.inserted, !matches!(how, Repair::Precise))
+        && r.len_on(product.len()) > 0
+    {
+        product.add_feature(NewFeature {
+            name: donor
+                .as_ref()
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|| "inserted".to_string())
+                .chars()
+                .take(100)
+                .collect(),
+            kind: "misc_feature".to_string(),
+            strand: Strand::None,
+            segments: vec![Segment { range: r }],
+            qualifiers: vec![Qualifier {
+                name: "note".to_string(),
+                values: vec![format!("added by {}", details)],
+            }],
+            color: None,
+        })?;
+    }
+    // Would the nuclease cut the product again? An edit that leaves the target intact is cut
+    // straight back, which is the usual reason a knock-in doesn't stick.
+    let mut recut = Vec::new();
+    for (name, c) in &resolved {
+        for r in still_a_target(&product, n, &c.spacer).map_err(fail)? {
+            recut.push(json!({ "guide": name, "spacer": c.spacer, "range": r }));
+        }
+    }
+    let mut notes = outcome.notes.clone();
+    notes.extend(report.notes.iter().cloned());
+    if !recut.is_empty() {
+        notes.push(format!(
+            "the product is still a {} target for {}: the nuclease would cut it again. An edit \
+             that is meant to stick has to change the PAM or the seed region of the \
+             protospacer, with a silent mutation where that falls in a coding sequence",
+            n.name,
+            recut
+                .iter()
+                .filter_map(|r| r.get("guide").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let description = outcome.description.clone();
+    let opened = super::cloning::open_product(s, product, false)?;
+    Ok(json!({
+        "product": opened,
+        "description": description,
+        "breaks": report.breaks.len(),
+        "still_a_target": recut,
+        "notes": notes,
     }))
 }

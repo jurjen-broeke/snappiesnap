@@ -8,6 +8,7 @@
 use eframe::egui::{self, RichText, Sense, Ui, vec2};
 use serde_json::{Value, json};
 use snappiesnap_engine::Session;
+use snappiesnap_engine::bio::crispr::{FEATURE_KIND, NAME_PREFIX};
 use snappiesnap_engine::doc::{Range, Strand};
 
 use crate::theme::Tokens;
@@ -23,6 +24,57 @@ pub enum CrisprAction {
     Add(Value),
     /// Put the two ordering oligos on the clipboard.
     Copy(String),
+    /// Simulate the edit: `crispr_edit` params.
+    Edit(Value),
+}
+
+/// How the break is repaired, as the panel offers it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RepairKind {
+    /// Rejoined exactly: the control.
+    Precise,
+    /// A stated deletion and insertion, as sequencing showed.
+    #[default]
+    Indel,
+    /// Two guides, losing what lies between them.
+    Excision,
+    /// A donor knocked in.
+    Hdr,
+}
+
+impl RepairKind {
+    pub const ALL: [RepairKind; 4] = [
+        RepairKind::Indel,
+        RepairKind::Hdr,
+        RepairKind::Excision,
+        RepairKind::Precise,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RepairKind::Precise => "Rejoined exactly",
+            RepairKind::Indel => "Indel at the break",
+            RepairKind::Excision => "Excise between two guides",
+            RepairKind::Hdr => "Knock in a donor",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            RepairKind::Precise => {
+                "The control: the break is rejoined as it was, so the nuclease can cut it again"
+            }
+            RepairKind::Indel => {
+                "What end-joining usually leaves. Put in the numbers sequencing showed to carry \
+                 on from the construct a clone really has"
+            }
+            RepairKind::Excision => "Two guides cut, and the stretch between them is lost",
+            RepairKind::Hdr => {
+                "The donor's homology arms are found by matching its ends against this \
+                 construct, not taken on trust"
+            }
+        }
+    }
 }
 
 /// One designed guide as shown.
@@ -61,6 +113,17 @@ pub struct CrisprState {
     /// What the scan reported about itself.
     pub notes: Vec<String>,
     pub found: usize,
+    /// The guides chosen for the edit, by name.
+    pub cutting_with: Vec<String>,
+    pub repair: RepairKind,
+    pub delete_before: usize,
+    pub delete_after: usize,
+    pub insert: String,
+    /// The donor, as an open document's id.
+    pub donor: Option<u64>,
+    pub min_arm: usize,
+    /// What the last simulated edit said.
+    pub edit_result: Option<Result<String, String>>,
 }
 
 impl Default for CrisprState {
@@ -75,11 +138,71 @@ impl Default for CrisprState {
             results: None,
             notes: Vec::new(),
             found: 0,
+            cutting_with: Vec::new(),
+            repair: RepairKind::default(),
+            delete_before: 0,
+            delete_after: 4,
+            insert: String::new(),
+            donor: None,
+            min_arm: 30,
+            edit_result: None,
         }
     }
 }
 
 impl CrisprState {
+    /// The `crispr_edit` params for the guides and repair chosen.
+    pub fn edit_params(&self) -> Value {
+        let repair = match self.repair {
+            RepairKind::Precise => json!({"kind": "precise"}),
+            RepairKind::Excision => json!({"kind": "excision"}),
+            RepairKind::Indel => json!({
+                "kind": "indel",
+                "delete_before": self.delete_before,
+                "delete_after": self.delete_after,
+                "insert": self.insert,
+            }),
+            RepairKind::Hdr => json!({
+                "kind": "hdr",
+                "document": self.donor,
+                "min_arm": self.min_arm,
+            }),
+        };
+        json!({ "guides": self.cutting_with, "nuclease": self.nuclease, "repair": repair })
+    }
+
+    /// Keep what `crispr_edit` answered, as one line to show.
+    pub fn set_edit_result(&mut self, answer: Result<Value, String>) {
+        self.edit_result = Some(answer.map(|v| {
+            let name = v
+                .get("product")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("the product");
+            let length = v
+                .get("product")
+                .and_then(|p| p.get("length"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let description = v
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let recut = v
+                .get("still_a_target")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            format!(
+                "{name} ({length} bp) opened in a new tab: {description}.{}",
+                if recut {
+                    " The nuclease would cut it again."
+                } else {
+                    ""
+                }
+            )
+        }));
+    }
+
     /// The `crispr_guides` params, looking in `target` when there is one.
     pub fn params(&self, target: Option<Range>) -> Value {
         let avoid: Vec<String> = self
@@ -201,6 +324,159 @@ fn cut_text(g: &ShownGuide) -> String {
         (None, Some(b)) => format!("{} (bottom)", b + 1),
         (None, None) => "-".to_string(),
     }
+}
+
+/// The guides kept on the construct, by name, in the order they were added.
+fn kept_guides(session: &Session) -> Vec<String> {
+    session
+        .document()
+        .map(|d| {
+            d.molecule
+                .features()
+                .iter()
+                .filter(|f| f.kind == FEATURE_KIND && f.name.starts_with(NAME_PREFIX))
+                .map(|f| f.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The "Simulate the edit" block: cut with the guides kept on the construct, repair the break,
+/// and open the product as a new construct.
+pub fn show_edit(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let kept = kept_guides(session);
+    ui.label(RichText::new("Simulate the edit").strong());
+    if kept.is_empty() {
+        ui.label(
+            RichText::new(
+                "Keep a guide first: design one above and press Keep. The edit cuts with the \
+                 guides kept on this construct.",
+            )
+            .small()
+            .color(t.text_muted),
+        );
+        return None;
+    }
+    state.cutting_with.retain(|g| kept.contains(g));
+    if state.cutting_with.is_empty()
+        && let Some(first) = kept.first()
+    {
+        state.cutting_with.push(first.clone());
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Cut with");
+        for g in &kept {
+            let mut on = state.cutting_with.contains(g);
+            if ui.checkbox(&mut on, g).changed() {
+                if on {
+                    state.cutting_with.push(g.clone());
+                } else {
+                    state.cutting_with.retain(|x| x != g);
+                }
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Repair");
+        egui::ComboBox::from_id_salt("crispr-repair")
+            .selected_text(state.repair.label())
+            .show_ui(ui, |ui| {
+                for k in RepairKind::ALL {
+                    ui.selectable_value(&mut state.repair, k, k.label())
+                        .on_hover_text(k.hint());
+                }
+            });
+        match state.repair {
+            RepairKind::Indel => {
+                ui.label("lose");
+                ui.add(egui::DragValue::new(&mut state.delete_before).range(0..=10_000))
+                    .on_hover_text("Bases lost before the break");
+                ui.label("before and");
+                ui.add(egui::DragValue::new(&mut state.delete_after).range(0..=10_000))
+                    .on_hover_text("Bases lost after the break");
+                ui.label("after; gain");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.insert)
+                        .desired_width(110.0)
+                        .hint_text("bases"),
+                )
+                .on_hover_text("Bases gained at the break, 5' to 3' on the top strand");
+            }
+            RepairKind::Hdr => {
+                ui.label("donor");
+                let others: Vec<(u64, String)> = session
+                    .documents()
+                    .into_iter()
+                    .filter(|d| !d.active)
+                    .map(|d| (d.id, d.name))
+                    .collect();
+                if others.is_empty() {
+                    ui.label(
+                        RichText::new("open the donor in another tab")
+                            .small()
+                            .color(t.text_muted),
+                    );
+                    state.donor = None;
+                } else {
+                    if !others.iter().any(|(id, _)| Some(*id) == state.donor) {
+                        state.donor = others.first().map(|(id, _)| *id);
+                    }
+                    let shown = others
+                        .iter()
+                        .find(|(id, _)| Some(*id) == state.donor)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt("crispr-donor")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (id, name) in &others {
+                                ui.selectable_value(&mut state.donor, Some(*id), name);
+                            }
+                        });
+                }
+                ui.label("arms at least");
+                ui.add(
+                    egui::DragValue::new(&mut state.min_arm)
+                        .range(15..=5_000)
+                        .suffix(" bp"),
+                );
+            }
+            _ => {}
+        }
+        let ready = !state.cutting_with.is_empty()
+            && (state.repair != RepairKind::Hdr || state.donor.is_some())
+            && (state.repair != RepairKind::Excision || state.cutting_with.len() == 2);
+        if ui
+            .add_enabled(ready, egui::Button::new("Simulate"))
+            .on_hover_text("The product opens as a new construct; this one is not changed")
+            .clicked()
+        {
+            action = Some(CrisprAction::Edit(state.edit_params()));
+        }
+    });
+    if state.repair == RepairKind::Excision && state.cutting_with.len() != 2 {
+        ui.label(
+            RichText::new("An excision needs exactly two guides.")
+                .small()
+                .color(t.text_muted),
+        );
+    }
+    match &state.edit_result {
+        Some(Ok(line)) => {
+            ui.label(RichText::new(line).small());
+        }
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(t.error));
+        }
+        None => {}
+    }
+    action
 }
 
 pub fn show(
@@ -475,6 +751,44 @@ mod tests {
         assert!(p.get("range").is_none());
     }
 
+    #[test]
+    fn edit_params_follow_the_panel() {
+        let mut s = CrisprState {
+            cutting_with: vec!["grEGFP".into()],
+            repair: RepairKind::Indel,
+            delete_before: 1,
+            delete_after: 4,
+            insert: "TT".into(),
+            ..CrisprState::default()
+        };
+        let p = s.edit_params();
+        assert_eq!(p["guides"], json!(["grEGFP"]));
+        assert_eq!(p["repair"]["kind"], "indel");
+        assert_eq!(p["repair"]["delete_before"], 1);
+        assert_eq!(p["repair"]["insert"], "TT");
+        s.repair = RepairKind::Hdr;
+        s.donor = Some(7);
+        s.min_arm = 45;
+        let p = s.edit_params();
+        assert_eq!(p["repair"]["kind"], "hdr");
+        assert_eq!(p["repair"]["document"], 7);
+        assert_eq!(p["repair"]["min_arm"], 45);
+        s.repair = RepairKind::Precise;
+        assert_eq!(s.edit_params()["repair"], json!({"kind": "precise"}));
+
+        // The answer becomes one line, and a re-cut is called out.
+        s.set_edit_result(Ok(json!({
+            "product": {"name": "knock-in", "length": 343},
+            "description": "20 bases knocked in",
+            "still_a_target": [{"guide": "grEGFP"}],
+        })));
+        let line = s.edit_result.clone().unwrap().unwrap();
+        assert!(line.contains("knock-in (343 bp)"), "{line}");
+        assert!(line.contains("cut it again"), "{line}");
+        s.set_edit_result(Err("no".into()));
+        assert!(s.edit_result.unwrap().is_err());
+    }
+
     /// The panel with real results draws. Set `SNAPPIESNAP_CRISPR_PNG=/path.png` to look.
     #[test]
     fn panel_with_results_draws() {
@@ -509,14 +823,24 @@ mod tests {
             state.results
         );
         let t = Tokens::light();
+        // A guide kept on the construct, so the edit block has something to cut with.
+        session
+            .execute(
+                "crispr_add_guide",
+                json!({ "spacer": state.results.as_ref().unwrap().as_ref().unwrap()[0].spacer }),
+            )
+            .unwrap();
+        state.repair = RepairKind::Hdr;
         let image = crate::offscreen::render(
             1400,
-            360,
+            460,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {
                 egui::Frame::new().fill(t.panel).show(ui, |ui| {
                     show(ui, &t, &session, &mut state);
+                    ui.separator();
+                    show_edit(ui, &t, &session, &mut state);
                 });
             },
         )

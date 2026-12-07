@@ -3544,7 +3544,9 @@ impl App {
         let t = self.tokens;
         use crate::crispr_view::CrisprAction;
         let action = crate::crispr_view::show(ui, &t, &self.session, &mut self.crispr);
-        match action {
+        ui.separator();
+        let edit = crate::crispr_view::show_edit(ui, &t, &self.session, &mut self.crispr);
+        match action.or(edit) {
             Some(CrisprAction::Design(params)) => {
                 let answer = self
                     .session
@@ -3560,6 +3562,21 @@ impl App {
                 self.run("crispr_add_guide", params);
             }
             Some(CrisprAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(CrisprAction::Edit(params)) => {
+                // The product opens in a new tab, so the answer is kept on this one's panel
+                // before the tabs change.
+                let answer = self
+                    .session
+                    .execute("crispr_edit", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_edit_result(answer.clone());
+                if let Ok(v) = answer {
+                    self.state.status = v
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
             None => {}
         }
     }

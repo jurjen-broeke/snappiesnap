@@ -189,7 +189,7 @@ impl Part {
     }
 
     /// This part followed by `other`.
-    fn join(mut self, other: &Part) -> Part {
+    pub fn join(mut self, other: &Part) -> Part {
         let offset = self.seq.len();
         self.seq.extend_from_slice(&other.seq);
         self.features.extend(other.features.iter().map(|f| {
@@ -313,27 +313,45 @@ impl DsFragment {
 
 /// A cut: the top- and bottom-strand cut positions and the enzyme.
 #[derive(Debug, Clone)]
-struct Cut {
-    top: usize,
-    bottom: usize,
-    enzyme: String,
+pub struct Cut {
+    /// Top-strand cut, as the number of residues before it.
+    pub top: usize,
+    /// Bottom-strand cut, in the same coordinates.
+    pub bottom: usize,
+    /// What made the cut: an enzyme's name, or a guide's.
+    pub label: String,
 }
 
 /// Cut `m` with `enzymes` into double-stranded fragments, in order along the molecule (a
 /// circular molecule's last fragment runs across the origin). An uncut molecule gives no
 /// fragments.
 pub fn digest_fragments(m: &Molecule, enzymes: &[Enzyme]) -> Vec<DsFragment> {
-    let len = m.len();
-    let circular = m.topology() == Topology::Circular;
-    let mut cuts: Vec<Cut> = find_sites(m, enzymes)
+    let cuts: Vec<Cut> = find_sites(m, enzymes)
         .into_iter()
         .filter_map(|s| {
             Some(Cut {
                 top: s.cut?,
                 bottom: s.cut_bottom?,
-                enzyme: enzymes.get(s.enzyme)?.name.clone(),
+                label: enzymes.get(s.enzyme)?.name.clone(),
             })
         })
+        .collect();
+    fragments_at(m, cuts)
+}
+
+/// Cut `m` at `cuts` into double-stranded fragments, in order along the molecule (a circular
+/// molecule's last fragment runs across the origin). Cuts outside a linear molecule, and
+/// repeated cuts at the same two positions, are dropped; no cuts gives no fragments.
+///
+/// This is where a restriction digest and a CRISPR nuclease's break meet: both are a pair of
+/// strand cuts, so both leave the same kind of fragment with the same kind of end, and both
+/// ligate by the same rules.
+pub fn fragments_at(m: &Molecule, cuts: Vec<Cut>) -> Vec<DsFragment> {
+    let len = m.len();
+    let circular = m.topology() == Topology::Circular;
+    let mut cuts: Vec<Cut> = cuts
+        .into_iter()
+        .filter(|c| c.top <= len && c.bottom <= len)
         .filter(|c| circular || (c.top.min(c.bottom) > 0 && c.top.max(c.bottom) < len))
         .collect();
     cuts.sort_by_key(|c| c.top);
@@ -407,8 +425,8 @@ pub fn digest_fragments(m: &Molecule, enzymes: &[Enzyme]) -> Vec<DsFragment> {
             part,
             left,
             right,
-            left_enzyme: a.map(|c| c.enzyme.clone()),
-            right_enzyme: b.map(|c| c.enzyme.clone()),
+            left_enzyme: a.map(|c| c.label.clone()),
+            right_enzyme: b.map(|c| c.label.clone()),
         });
     }
     out

@@ -4,6 +4,16 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.48.0 (2026-12-07)
+
+### Added
+
+- **Simulate the cut and its repair, from the CRISPR tab or from a script.** Pick the guides you kept on the construct, pick how the break is repaired, and get the product as a new document with the edit written into its construction history. A circular plasmid cut once comes back linear; cut twice, the piece between the breaks comes out. The fragments are the same kind the restriction tools produce, with their ends and overhangs, so a Cas12a break really does leave a 5-base 5' overhang.
+- **Four repair outcomes.** *Rejoined cleanly* puts the ends back as they were. *Indel* deletes a few bases either side of the break and can add some, which is what non-homologous end joining usually does. *Cut out the piece between two breaks* drops the stretch two guides bracket. *Knock in a donor* finds the homology arms in another open document, checks they match in exactly one place each, and replaces the span between them with what the donor carries; the knocked-in stretch is annotated in the product.
+- **Paired nickases make one break.** Two guides that nick opposite strands within 100 bases are treated as the single staggered break they are in the lab, with the overhang that leaves; a nick with no partner is reported and leaves the molecule whole.
+- **The re-cut check.** After the edit, every guide is tried against the product and any place it would still cut is reported, which is the usual reason a knock-in doesn't stick.
+- **Every refusal says why**, in words you can act on: the arms matched in more than one place, the break is outside the stretch the donor covers, an arm is shorter than you asked for, two breaks are needed to cut a piece out.
+
 ## 0.47.0 (2026-12-07)
 
 ### Added

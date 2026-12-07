@@ -10,9 +10,11 @@
 //! Phase 1 (this module) finds and scores guides and writes the oligos to order. Simulating
 //! the break and its repair, and searching for off-targets, follow; see `plan/crispr.md`.
 
+pub mod edit;
 pub mod guide;
 pub mod nuclease;
 
+pub use edit::{Break, CutReport, Guide, Outcome, Repair, cut, repair, still_a_target};
 pub use guide::{
     Candidate, FEATURE_KIND, NAME_PREFIX, Oligos, Options, OrderFormat, Report, candidates, order,
     suggested_name,
@@ -35,4 +37,6 @@ pub enum CrisprError {
     Nuclease(#[from] NucleaseError),
     #[error(transparent)]
     Seq(#[from] snappiesnap_doc::SeqError),
+    #[error(transparent)]
+    Doc(#[from] snappiesnap_doc::DocError),
 }

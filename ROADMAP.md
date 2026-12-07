@@ -22,11 +22,11 @@
 | M7 | Alignment, chromatograms | done: DNA and protein alignment, alignment to the construct, multiple alignment; chromatograms from .ab1 and .scf with a Trace tab, quality trimming and reads aligned to the construct. Later: traces under alignments, assembling several reads |
 | M8 | Web build, performance budgets, installers | in progress: web version runs in the browser with file open and download (docs/web.md, 0.15.0); packaging on GitHub Actions (docs/packaging.md): Linux .deb/.rpm, Windows .exe/.msi, the web archive and a universal macOS .dmg, published from a version tag (unsigned until certificates are set up) |
 | M9 | Parity long tail ([docs/gaps.md](docs/gaps.md)) | in progress: saving without construction history, map zoom and side-by-side maps, features table and editor, feature detection (own files and a built-in set from public records, near matches, FPbase proteins by translation) done |
-| M10 | CRISPR: guide design, editing simulation, off-targets | in progress: phase 1 done (nuclease table of 11 variants, guide design and scoring, naming, ordering oligos, CRISPR tab). Next: simulating the break and its repair (NHEJ, HDR with a donor), then off-target search. See `plan/crispr.md` |
+| M10 | CRISPR: guide design, editing simulation, off-targets | in progress: phase 1 done (nuclease table of 11 variants, guide design and scoring, naming, ordering oligos, CRISPR tab); phase 2 done (the break as fragments with their ends, paired nickases, rejoin/indel/excision/HDR repair, the re-cut check, the product as a new document with its history). Next: off-target search. See `plan/crispr.md` |
 
 ## Planned
 
 | Item | Notes |
 |---|---|
-| CRISPR phases 2-4 | Simulate the break and its repair (NHEJ, MMEJ, HDR with a donor, base and prime editing), then off-target search against a space the user chooses. Design in `plan/crispr.md`. |
+| CRISPR phases 3-4 | Off-target search against a space the user chooses, then MMEJ, base and prime editing, screening primers and a diagnostic digest for the junction. Design in `plan/crispr.md`. |
 | More experiment designs | The Experiments menu holds Simulate Gel, Diagnostic Digest and Check Reads. Any workflow for one construct run across several files or constructs belongs here. |
