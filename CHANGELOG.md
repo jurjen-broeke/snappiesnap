@@ -4,6 +4,16 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.51.1 (2026-12-07)
+
+### Fixed
+
+- **A restriction site's hover card stays readable when many enzymes cut the same way.** Some sites are cut identically by a long list of enzymes — with a REBASE set loaded, ClaI has dozens — and that list used to run across the overhang text. The card is now titled with the one enzyme name, and the others follow on their own wrapped line, six at most, with "and N more" for the rest.
+
+### Added
+
+- **Blunt and sticky ends have their own colours.** The kind of end an enzyme leaves — blunt, a 5' overhang or a 3' overhang — now has a distinct colour in both themes, on the site hover card and in the Ends column of the digest's fragment table, so a blunt digest is told apart from a sticky-ended one without reading the words.
+
 ## 0.51.0 (2026-12-07)
 
 ### Added

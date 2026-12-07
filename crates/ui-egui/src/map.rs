@@ -1127,22 +1127,55 @@ fn draw_linear(painter: &egui::Painter, rect: Rect, v: &View, selection: Option<
 /// The top of a hover card: a title, a muted position and a badge on the right; then a
 /// muted summary line. Shared by the restriction site and primer cards.
 fn card_header(ui: &mut Ui, t: &Tokens, title: &str, position: &str, badge: &str, summary: &str) {
-    ui.set_min_width(230.0);
+    card_header_badged(ui, t, title, position, badge, t.accent, summary);
+}
+
+/// As [`card_header`], with the badge in a colour of its own: the kind of cut end, so blunt
+/// and the two overhangs are told apart without reading the words.
+///
+/// The title is one name and the badge sits at the right of the same row. Anything that can
+/// run long — the other enzymes that cut here — goes on its own wrapped line below, so a site
+/// with twenty isoschizomers cannot push the badge off the card.
+fn card_header_badged(
+    ui: &mut Ui,
+    t: &Tokens,
+    title: &str,
+    position: &str,
+    badge: &str,
+    badge_color: egui::Color32,
+    summary: &str,
+) {
+    ui.set_min_width(CARD_MIN_WIDTH);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).strong().color(t.text));
         ui.label(egui::RichText::new(position).color(t.text_muted));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             egui::Frame::new()
-                .stroke(Stroke::new(1.0, t.accent))
+                .stroke(Stroke::new(1.0, badge_color))
                 .corner_radius(4)
                 .inner_margin(egui::Margin::symmetric(6, 1))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(badge).small().color(t.text));
+                    ui.label(egui::RichText::new(badge).small().color(badge_color));
                 });
         });
     });
     ui.label(egui::RichText::new(summary).color(t.text_muted));
 }
+
+/// A line that may run long, wrapped inside the card rather than widening it.
+fn card_wrapped(ui: &mut Ui, t: &Tokens, text: String) {
+    ui.scope(|ui| {
+        ui.set_max_width(CARD_WRAP_WIDTH);
+        ui.label(egui::RichText::new(text).small().color(t.text_muted));
+    });
+}
+
+/// Smallest width of a hover card, and the width long lines wrap at inside one.
+const CARD_MIN_WIDTH: f32 = 230.0;
+const CARD_WRAP_WIDTH: f32 = 330.0;
+/// Most alternative enzyme names spelled out in a card before the rest are counted. A site
+/// can have twenty isoschizomers, and a wall of names buries what the card is for.
+const MAX_ALTERNATIVES: usize = 6;
 
 /// A canvas for rows of bases in a hover card, with the same metrics in every card.
 struct StrandCanvas {
@@ -1229,17 +1262,35 @@ impl StrandCanvas {
 /// sequence with the cut drawn through them.
 fn site_card(ui: &mut Ui, t: &Tokens, d: &SiteDetail) {
     let sites = if d.count == 1 { "site" } else { "sites" };
-    card_header(
+    card_header_badged(
         ui,
         t,
-        &d.names,
+        &d.label,
         &format!("({})", d.position),
         &d.overhang_text(),
+        d.end_color(t),
         &format!(
             "{} {sites}  ·  {} bp  ·  {}",
             d.count, d.specific, d.notation
         ),
     );
+    // The enzymes that cut the same way. There can be twenty of them, so they wrap onto their
+    // own lines and the tail is counted rather than spelled out.
+    let others = d.other_names();
+    if !others.is_empty() {
+        let shown = others.len().min(MAX_ALTERNATIVES);
+        let listed = others.get(..shown).unwrap_or_default().join(", ");
+        let rest = others.len() - shown;
+        card_wrapped(
+            ui,
+            t,
+            match rest {
+                0 => format!("Also {listed}"),
+                1 => format!("Also {listed} and 1 more"),
+                n => format!("Also {listed} and {n} more"),
+            },
+        );
+    }
     let Some(w) = &d.window else {
         return;
     };
@@ -1531,13 +1582,57 @@ mod tests {
         assert!((last - pos2(0.0, 10.0)).length() < 1e-3);
     }
 
-    /// Hover cards for a 5' overhang, a blunt cut and an outside cutter on the reverse strand
-    /// draw without trouble. Set `SNAPPIESNAP_CARD_PNG=/path.png` to look at them.
+    /// A site whose enzymes run to twenty names still shows its overhang badge, because the
+    /// names wrap onto their own line and the tail is counted.
+    /// Set `SNAPPIESNAP_LONG_CARD_PNG=/path.png` to look.
+    #[test]
+    fn a_long_name_list_is_cut_short_rather_than_pushing_the_badge_off_the_card() {
+        // A site with twenty isoschizomers, as a loaded REBASE set gives for ClaI.
+        let names: Vec<String> = (1..=20).map(|i| format!("Xyz{i}I")).collect();
+        let d = crate::enzymes::SiteDetail {
+            names: names.join(", "),
+            label: "Xyz1I".to_string(),
+            notation: "AT^CGAT".to_string(),
+            position: 24,
+            count: 1,
+            specific: 6,
+            overhang: 2,
+            window: None,
+        };
+        let others = d.other_names();
+        assert_eq!(others.len(), 19);
+        assert!(!others.contains(&"Xyz1I"));
+        // The card spells out at most MAX_ALTERNATIVES of them and counts the rest.
+        let t = Tokens::light();
+        let image = crate::offscreen::render(
+            460,
+            160,
+            1.0,
+            |ctx| t.apply(ctx),
+            |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| site_card(ui, &t, &d));
+            },
+        )
+        .unwrap();
+        if let Ok(path) = std::env::var("SNAPPIESNAP_LONG_CARD_PNG") {
+            crate::offscreen::write_png(&path, &image).unwrap();
+        }
+        assert!(image.width() > 0 && image.height() > 0);
+    }
+
+    /// Hover cards for each kind of cut end, and a site with several isoschizomers, draw
+    /// without trouble. Set `SNAPPIESNAP_CARD_PNG=/path.png` to look at them.
     #[test]
     fn site_cards_draw() {
         use snappiesnap_engine::doc::{Alphabet, Seq};
         use snappiesnap_engine::enzymes::EnzymeDb;
-        let s = format!("TTTGAATTCTTTCCCGGGTTT{}GAGACCAAAA", "T".repeat(20));
+        // ClaI (ATCGAT) has a long list of enzymes that cut it the same way, and KpnI
+        // (GGTACC) leaves a 3' overhang: between them the card has to show all three kinds of
+        // end and a name list that would otherwise run off the side.
+        let s = format!(
+            "TTTGAATTCTTTCCCGGGTTTATCGATTTTGGTACCTTT{}GAGACCAAAA",
+            "T".repeat(20)
+        );
         let m = Molecule::new("m", Seq::new(Alphabet::Dna, s).unwrap(), Topology::Linear).unwrap();
         let sites = crate::enzymes::map_sites(
             &EnzymeDb::default(),
@@ -1550,7 +1645,13 @@ mod tests {
                 .find(|s| s.detail.names.split(", ").any(|x| x == n))
                 .unwrap()
         };
-        let cards = [pick("EcoRI"), pick("SmaI"), pick("BsaI")];
+        let cards = [
+            pick("EcoRI"),
+            pick("SmaI"),
+            pick("ClaI"),
+            pick("KpnI"),
+            pick("BsaI"),
+        ];
         let mut pm = Molecule::new(
             "p",
             Seq::new(
@@ -1570,12 +1671,36 @@ mod tests {
         }
         let primer_marks = crate::enzymes::primer_marks(&pm, &Default::default());
         assert_eq!(primer_marks.len(), 2);
+        // Each kind of end has its own colour, and they really are three different ones.
         assert_eq!(cards[1].detail.overhang_text(), "Blunt");
-        assert!(cards[2].detail.window.is_some());
+        assert_eq!(cards[1].detail.end_kind(), 0);
+        assert_eq!(cards[0].detail.end_kind(), 1, "EcoRI leaves a 5' overhang");
+        assert_eq!(cards[3].detail.end_kind(), 2, "KpnI leaves a 3' overhang");
+        let t0 = Tokens::dark();
+        let mut colours: Vec<[u8; 4]> = cards
+            .iter()
+            .map(|c| c.detail.end_color(&t0).to_array())
+            .collect();
+        colours.sort_unstable();
+        colours.dedup();
+        assert_eq!(
+            colours.len(),
+            3,
+            "blunt and the two overhangs look different"
+        );
+        // ClaI has several enzymes that cut it the same way, so the card has a name list to
+        // wrap. A loaded REBASE set has many more; see `a_long_name_list_is_cut_short`.
+        let clai = &cards[2].detail;
+        assert!(clai.other_names().len() >= 3, "{:?}", clai.other_names());
+        assert!(
+            !clai.other_names().contains(&clai.label.as_str()),
+            "the name in the title is not repeated in the list"
+        );
+        assert!(cards[4].detail.window.is_some());
         let t = Tokens::dark();
         let image = crate::offscreen::render(
             460,
-            760,
+            1180,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {

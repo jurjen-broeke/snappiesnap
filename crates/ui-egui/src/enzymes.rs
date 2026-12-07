@@ -56,6 +56,35 @@ impl SiteDetail {
             n => format!("3' overhang, {} nt", n.unsigned_abs()),
         }
     }
+
+    /// Which kind of end this cut leaves, as an index into [`crate::theme::Tokens::cut_ends`]:
+    /// 0 blunt, 1 a 5' overhang, 2 a 3' overhang.
+    pub fn end_kind(&self) -> usize {
+        match self.overhang {
+            0 => 0,
+            n if n > 0 => 1,
+            _ => 2,
+        }
+    }
+
+    /// The colour that marks this kind of end, so blunt and the two overhangs are told apart
+    /// at a glance rather than by reading the words.
+    pub fn end_color(&self, t: &crate::theme::Tokens) -> eframe::egui::Color32 {
+        t.cut_ends
+            .get(self.end_kind())
+            .copied()
+            .unwrap_or(t.text_muted)
+    }
+
+    /// The enzymes that cut here other than [`SiteDetail::label`], in the order `names` has
+    /// them.
+    pub fn other_names(&self) -> Vec<&str> {
+        self.names
+            .split(", ")
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && *n != self.label)
+            .collect()
+    }
 }
 
 /// A stretch of both strands around a site. Indices count characters from the window start.

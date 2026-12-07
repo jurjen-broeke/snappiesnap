@@ -50,6 +50,10 @@ pub struct Tokens {
     pub gel: Color32,
     pub gel_well: Color32,
     pub gel_band: Color32,
+    /// The three kinds of cut end a restriction enzyme leaves: blunt, a 5' overhang, a 3'
+    /// overhang, in that order. Distinct hues so the kind reads at a glance without the
+    /// words, and distinct from [`Tokens::accent`], which draws the cut itself.
+    pub cut_ends: [Color32; 3],
     /// Feature colours, cycled by feature index when a feature has no colour of its own.
     pub feature_palette: [Color32; 8],
     /// Chromatogram channels A, C, G and T (the field's usual green, blue, black, red; G is
@@ -81,6 +85,11 @@ impl Tokens {
             gel: Color32::from_rgb(0x10, 0x12, 0x16),
             gel_well: Color32::from_rgb(0x2a, 0x2e, 0x36),
             gel_band: Color32::from_rgb(0xf3, 0xf6, 0xff),
+            cut_ends: [
+                Color32::from_rgb(0x9a, 0xa1, 0xab),
+                Color32::from_rgb(0x4e, 0xcf, 0xa8),
+                Color32::from_rgb(0xf0, 0xa5, 0x4f),
+            ],
             feature_palette: [
                 Color32::from_rgb(0x5d, 0xa9, 0xe9),
                 Color32::from_rgb(0x8f, 0xd1, 0x7f),
@@ -123,6 +132,11 @@ impl Tokens {
             gel: Color32::from_rgb(0x1a, 0x1c, 0x22),
             gel_well: Color32::from_rgb(0x3a, 0x3f, 0x4a),
             gel_band: Color32::from_rgb(0xf3, 0xf6, 0xff),
+            cut_ends: [
+                Color32::from_rgb(0x5d, 0x66, 0x73),
+                Color32::from_rgb(0x0f, 0x7a, 0x61),
+                Color32::from_rgb(0xa5, 0x5a, 0x00),
+            ],
             feature_palette: [
                 Color32::from_rgb(0x2b, 0x7b, 0xc4),
                 Color32::from_rgb(0x3f, 0x9a, 0x3a),

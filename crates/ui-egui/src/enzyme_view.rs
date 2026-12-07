@@ -177,6 +177,19 @@ impl EnzymeViewState {
 /// Most rows shown in the table (the filter narrows the rest).
 const MAX_ROWS: usize = 2000;
 
+/// The colour that marks the kind of end `name` leaves, the same three hues the map's hover card
+/// uses: blunt, a 5' overhang, a 3' overhang. An end of a linear molecule (no enzyme), or an
+/// enzyme whose cut the database doesn't give, stays muted rather than claiming a kind.
+fn end_color(db: &EnzymeDb, name: Option<&str>, t: &Tokens) -> egui::Color32 {
+    let kind = match name.and_then(|n| db.get(n)).and_then(|(_, e)| e.overhang()) {
+        Some(0) => 0,
+        Some(n) if n > 0 => 1,
+        Some(_) => 2,
+        None => return t.text_muted,
+    };
+    t.cut_ends.get(kind).copied().unwrap_or(t.text_muted)
+}
+
 /// Draw the view. `preferred` is the enzyme set the map draws from, which the table lists by
 /// default.
 pub fn show(
@@ -540,11 +553,21 @@ pub fn show(
                                     }
                                     .to_string(),
                                 );
-                                ui.label(format!(
-                                    "{} – {}",
-                                    f.left.as_deref().unwrap_or("end"),
-                                    f.right.as_deref().unwrap_or("end")
-                                ));
+                                // Each end is coloured by the kind of end it is, so a blunt
+                                // digest and a sticky-ended one are told apart at a glance.
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (i, end) in [&f.left, &f.right].into_iter().enumerate() {
+                                        if i == 1 {
+                                            ui.label(RichText::new("–").color(t.text_muted));
+                                        }
+                                        let name = end.as_deref();
+                                        ui.label(
+                                            RichText::new(name.unwrap_or("end"))
+                                                .color(end_color(db, name, t)),
+                                        );
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
@@ -641,6 +664,61 @@ mod tests {
         let cuts = state.cuts(&session, &session.document().unwrap().molecule);
         let eco = session.enzymes().get("EcoRI").unwrap().0;
         assert_eq!(cuts[eco].len(), 1);
+    }
+
+    /// The fragment table names the enzyme at each end, coloured by the kind of end it leaves,
+    /// so a blunt digest and a sticky-ended one are told apart without reading the enzyme list.
+    /// An end of a linear molecule belongs to no enzyme and stays muted.
+    #[test]
+    fn fragment_ends_are_coloured_by_the_kind_of_end() {
+        let s = format!(
+            "{}GAATTC{}CCCGGG{}CTGCAG{}",
+            "A".repeat(10),
+            "A".repeat(20),
+            "A".repeat(30),
+            "A".repeat(40)
+        );
+        let m = Molecule::new("m", Seq::new(Alphabet::Dna, s).unwrap(), Topology::Linear).unwrap();
+        let mut session =
+            Session::new().with_platform(std::sync::Arc::new(snappiesnap_engine::MemoryFs::new()));
+        session.open_document(Document::new(m));
+        let mut state = EnzymeViewState::default();
+        for n in ["EcoRI", "SmaI", "PstI"] {
+            state.chosen.insert(n.into());
+        }
+        let t = Tokens::dark();
+        let db = session.enzymes();
+        let mut colours: Vec<[u8; 4]> = ["EcoRI", "SmaI", "PstI"]
+            .into_iter()
+            .map(|n| end_color(db, Some(n), &t).to_array())
+            .collect();
+        colours.sort_unstable();
+        colours.dedup();
+        assert_eq!(
+            colours.len(),
+            3,
+            "blunt and the two overhangs look different"
+        );
+        assert_eq!(
+            end_color(db, None, &t),
+            t.text_muted,
+            "an end of a linear molecule claims no kind"
+        );
+        assert_eq!(end_color(db, Some("NoSuchI"), &t), t.text_muted);
+        let image = crate::offscreen::render(
+            1100,
+            520,
+            1.0,
+            |ctx| t.apply(ctx),
+            |ui| {
+                show(ui, &t, &session, &mut state, None);
+            },
+        )
+        .unwrap();
+        assert!(image.width() > 0);
+        if let Ok(path) = std::env::var("SNAPPIESNAP_ENZYME_PNG") {
+            crate::offscreen::write_png(&path, &image).unwrap();
+        }
     }
 
     /// Ticking enzymes and naming them makes a set, with no file and no dialog anywhere, so
