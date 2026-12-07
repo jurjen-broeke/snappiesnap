@@ -10,6 +10,7 @@ mod clipboard;
 /// the open document, so a copy is the same text wherever it is made.
 pub use clipboard::copy_text;
 mod cloning;
+mod crispr;
 mod edit;
 mod enzyme_sets;
 mod enzymes;
@@ -53,6 +54,7 @@ pub(crate) fn all() -> Vec<CommandSpec> {
     v.extend(experiment::specs());
     v.extend(translate::specs());
     v.extend(cloning::specs());
+    v.extend(crispr::specs());
     v.extend(history::specs());
     v.extend(topo::specs());
     v.extend(align::specs());

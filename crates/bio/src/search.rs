@@ -27,7 +27,7 @@ pub struct Hit {
 }
 
 /// IUPAC nucleotide code as a set of bases (A=1, C=2, G=4, T/U=8).
-fn bases(b: u8) -> u8 {
+pub(crate) fn bases(b: u8) -> u8 {
     match b.to_ascii_uppercase() {
         b'A' => 1,
         b'C' => 2,
@@ -48,7 +48,7 @@ fn bases(b: u8) -> u8 {
     }
 }
 
-fn complement(b: u8) -> u8 {
+pub(crate) fn complement(b: u8) -> u8 {
     let s = bases(b);
     // Swap A<->T and C<->G bits.
     ((s & 1) << 3) | ((s & 8) >> 3) | ((s & 2) << 1) | ((s & 4) >> 1)

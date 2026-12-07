@@ -16,6 +16,7 @@ pub enum View {
     Features,
     Primers,
     Enzymes,
+    Crispr,
     Gel,
     Align,
     History,
@@ -25,13 +26,14 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [View; 10] = [
+    pub const ALL: [View; 11] = [
         View::Map,
         View::Sequence,
         View::Trace,
         View::Features,
         View::Primers,
         View::Enzymes,
+        View::Crispr,
         View::Gel,
         View::Align,
         View::History,
@@ -45,6 +47,7 @@ impl View {
             View::Features => "Features",
             View::Primers => "Primers",
             View::Enzymes => "Enzymes",
+            View::Crispr => "CRISPR",
             View::Gel => "Gel",
             View::Align => "Align",
             View::History => "History",

@@ -11,6 +11,7 @@ pub mod assembly;
 pub mod cloning;
 pub mod codes;
 pub mod composition;
+pub mod crispr;
 pub mod design;
 pub mod diagnostic;
 pub mod enzymes;

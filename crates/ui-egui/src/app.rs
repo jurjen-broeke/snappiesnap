@@ -72,6 +72,7 @@ pub struct App {
     site_cache: crate::enzymes::SiteCache,
     enzyme_view: crate::enzyme_view::EnzymeViewState,
     primer_design: crate::primer_design::DesignState,
+    crispr: crate::crispr_view::CrisprState,
     gel_inputs: crate::gel_view::GelInputs,
     align: crate::align_view::AlignState,
     /// The sequence view's "Align with" pane: the last check and what drawing it needs.
@@ -170,6 +171,7 @@ impl App {
             site_cache: Default::default(),
             enzyme_view: Default::default(),
             primer_design: Default::default(),
+            crispr: Default::default(),
             gel_inputs: Default::default(),
             align: Default::default(),
             align_with: Default::default(),
@@ -2008,6 +2010,7 @@ impl App {
                 seq_view: std::mem::take(&mut self.seq_view),
                 enzyme_view: std::mem::take(&mut self.enzyme_view),
                 primer_design: std::mem::take(&mut self.primer_design),
+                crispr: std::mem::take(&mut self.crispr),
                 gel_inputs: std::mem::take(&mut self.gel_inputs),
                 align: std::mem::take(&mut self.align),
                 find: std::mem::take(&mut self.find),
@@ -2041,6 +2044,7 @@ impl App {
         self.enzyme_view = next.enzyme_view;
         self.enzyme_view.from = enzyme_list;
         self.primer_design = next.primer_design;
+        self.crispr = next.crispr;
         self.gel_inputs = next.gel_inputs;
         self.align = next.align;
         self.find = next.find;
@@ -2515,6 +2519,7 @@ impl App {
             View::Features => self.features_table(ui),
             View::Primers => self.primers_table(ui),
             View::Enzymes => self.enzymes_view(ui),
+            View::Crispr => self.crispr_view(ui),
             View::Align => self.align_view(ui),
             View::Gel => {
                 let t = self.tokens;
@@ -3530,6 +3535,31 @@ impl App {
             Some(AlignAction::Annotate(params)) => {
                 self.run("add_feature", params);
             }
+            None => {}
+        }
+    }
+
+    /// The CRISPR tab: design guides, keep them as features on the construct.
+    fn crispr_view(&mut self, ui: &mut egui::Ui) {
+        let t = self.tokens;
+        use crate::crispr_view::CrisprAction;
+        let action = crate::crispr_view::show(ui, &t, &self.session, &mut self.crispr);
+        match action {
+            Some(CrisprAction::Design(params)) => {
+                let answer = self
+                    .session
+                    .execute("crispr_guides", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_results(answer);
+            }
+            Some(CrisprAction::Select(range)) => {
+                self.run("select", json!({ "range": range }));
+            }
+            Some(CrisprAction::Add(params)) => {
+                // The guide becomes a feature, so the map and the Features tab show it at once.
+                self.run("crispr_add_guide", params);
+            }
+            Some(CrisprAction::Copy(text)) => ui.ctx().copy_text(text),
             None => {}
         }
     }
@@ -4707,6 +4737,7 @@ struct TabUi {
     seq_view: SeqViewState,
     enzyme_view: crate::enzyme_view::EnzymeViewState,
     primer_design: crate::primer_design::DesignState,
+    crispr: crate::crispr_view::CrisprState,
     gel_inputs: crate::gel_view::GelInputs,
     align: crate::align_view::AlignState,
     find: crate::find_bar::FindState,
@@ -4722,6 +4753,7 @@ impl TabUi {
             seq_view: Default::default(),
             enzyme_view: Default::default(),
             primer_design: Default::default(),
+            crispr: Default::default(),
             gel_inputs: Default::default(),
             align: Default::default(),
             find: Default::default(),

@@ -4,6 +4,16 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.47.0 (2026-12-07)
+
+### Added
+
+- **Design guide RNAs for CRISPR work, in a new CRISPR tab.** Pick a nuclease, pick a region (or the whole construct) and get the possible guides, best first: the spacer to order, its PAM, which strand it is on, where each strand is cut and what overhang that leaves, the GC content, the features it falls in, and a score out of 100 with the rules it breaks written out in words. The score is sequence-based only and says so: it makes no claim about chromatin, expression or delivery.
+- **Eleven nucleases to design against**, each with the published reference its PAM, spacer length and cut position come from: SpCas9, SpCas9-NG, SpRY, SaCas9, NmeCas9, CjCas9, AsCas12a and LbCas12a, the SpCas9 D10A and H840A nickases, and dSpCas9. Cas12a's 5' PAM, its staggered cut and its 5-base 5' overhang are handled like any other, and so are guides whose protospacer runs across the origin of a plasmid.
+- **Keep a guide on the construct as a named feature.** The name starts with `gr` and carries the feature it targets (`grEGFP`) or the position it cuts at (`gr1247`), and it is yours to change in the Features tab like any other feature. Because a guide is an ordinary feature it is drawn on the map and in the sequence view, travels into GenBank, EMBL and `.dna` files, and follows later edits to the sequence.
+- **The two oligos to order** for each guide, with the overhangs of the usual U6 guide vectors, and a G added at the 5' end where the spacer hasn't got one (and a note saying so). Copy them straight from the panel.
+- **Guides over MCP and the control channel**: `crispr_nucleases`, `crispr_guides`, `crispr_add_guide` and `crispr_guide_oligos`.
+
 ## 0.46.0 (2026-11-30)
 
 ### Added

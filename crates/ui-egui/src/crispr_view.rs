@@ -1,0 +1,528 @@
+//! The CRISPR tab: design guide RNAs against the open construct, look at why each one scored
+//! as it did, name them and keep them.
+//!
+//! A kept guide is a feature over its protospacer, so it appears on the map and in the
+//! sequence view at once, and is renamed in the Features tab like any other feature. The name
+//! offered here can be edited before keeping it.
+
+use eframe::egui::{self, RichText, Sense, Ui, vec2};
+use serde_json::{Value, json};
+use snappiesnap_engine::Session;
+use snappiesnap_engine::doc::{Range, Strand};
+
+use crate::theme::Tokens;
+
+/// What the user asked for in the panel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrisprAction {
+    /// Run `crispr_guides` with these params.
+    Design(Value),
+    /// Select a protospacer on the molecule.
+    Select(Range),
+    /// Keep a guide: `crispr_add_guide` params.
+    Add(Value),
+    /// Put the two ordering oligos on the clipboard.
+    Copy(String),
+}
+
+/// One designed guide as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownGuide {
+    /// The name to keep it under; editable before keeping.
+    pub name: String,
+    pub spacer: String,
+    pub pam: String,
+    pub protospacer: Range,
+    pub strand: Strand,
+    /// Where each strand is cut, as a count of residues before the cut.
+    pub cut: (Option<usize>, Option<usize>),
+    pub overhang: String,
+    pub gc: f64,
+    pub score: f64,
+    pub in_features: Vec<String>,
+    pub warnings: Vec<String>,
+    /// Forward and reverse ordering oligos, where they could be written.
+    pub oligos: Option<(String, String)>,
+    pub oligo_notes: Vec<String>,
+}
+
+pub struct CrisprState {
+    pub nuclease: String,
+    /// 0: the nuclease's usual spacer length.
+    pub spacer_len: usize,
+    pub count: usize,
+    pub u6: bool,
+    /// Only look inside the selection.
+    pub selection_only: bool,
+    /// Enzymes the guide vector is cut with, comma-separated.
+    pub avoid: String,
+    /// The results, or the error the command gave.
+    pub results: Option<Result<Vec<ShownGuide>, String>>,
+    /// What the scan reported about itself.
+    pub notes: Vec<String>,
+    pub found: usize,
+}
+
+impl Default for CrisprState {
+    fn default() -> Self {
+        CrisprState {
+            nuclease: "SpCas9".to_string(),
+            spacer_len: 0,
+            count: 20,
+            u6: true,
+            selection_only: true,
+            avoid: "BbsI, BsmBI".to_string(),
+            results: None,
+            notes: Vec::new(),
+            found: 0,
+        }
+    }
+}
+
+impl CrisprState {
+    /// The `crispr_guides` params, looking in `target` when there is one.
+    pub fn params(&self, target: Option<Range>) -> Value {
+        let avoid: Vec<String> = self
+            .avoid
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut p = json!({
+            "nuclease": self.nuclease,
+            "count": self.count.clamp(1, 500),
+            "u6": self.u6,
+            "avoid": avoid,
+        });
+        if let (Some(r), Some(o)) = (target, p.as_object_mut()) {
+            o.insert("range".to_string(), json!(r));
+        }
+        if let (true, Some(o)) = (self.spacer_len > 0, p.as_object_mut()) {
+            o.insert("spacer_len".to_string(), json!(self.spacer_len));
+        }
+        p
+    }
+
+    /// Keep the command's answer.
+    pub fn set_results(&mut self, answer: Result<Value, String>) {
+        match answer {
+            Ok(v) => {
+                self.found = v.get("found").and_then(Value::as_u64).unwrap_or(0) as usize;
+                self.notes = strings(v.get("notes"));
+                let guides = v
+                    .get("guides")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_guide).collect())
+                    .unwrap_or_default();
+                self.results = Some(Ok(guides));
+            }
+            Err(e) => {
+                self.found = 0;
+                self.notes.clear();
+                self.results = Some(Err(e));
+            }
+        }
+    }
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The overhang in words, from the `cut` the command reported.
+fn overhang_text(cut: &Value) -> String {
+    let kind = cut
+        .get("overhang")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let bases = cut
+        .get("overhang")
+        .and_then(|o| o.get("bases"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match kind {
+        "blunt" => "blunt".to_string(),
+        "five_prime" => format!("{bases} nt 5' overhang"),
+        "three_prime" => format!("{bases} nt 3' overhang"),
+        "nick" => "nick".to_string(),
+        _ => "no cut".to_string(),
+    }
+}
+
+fn parse_guide(v: &Value) -> Option<ShownGuide> {
+    let protospacer: Range = serde_json::from_value(v.get("protospacer")?.clone()).ok()?;
+    let strand: Strand = serde_json::from_value(v.get("strand")?.clone()).ok()?;
+    let cut = v.get("cut")?;
+    let at = |k: &str| cut.get(k).and_then(Value::as_u64).map(|n| n as usize);
+    let oligos = v.get("oligos").and_then(|o| {
+        Some((
+            o.get("forward")?.as_str()?.to_string(),
+            o.get("reverse")?.as_str()?.to_string(),
+        ))
+    });
+    Some(ShownGuide {
+        name: v.get("name")?.as_str()?.to_string(),
+        spacer: v.get("spacer")?.as_str()?.to_string(),
+        pam: v.get("pam")?.as_str()?.to_string(),
+        protospacer,
+        strand,
+        cut: (at("top"), at("bottom")),
+        overhang: overhang_text(cut),
+        gc: v.get("gc_percent")?.as_f64()?,
+        score: v.get("score")?.as_f64()?,
+        in_features: strings(v.get("in_features")),
+        warnings: strings(v.get("warnings")),
+        oligos,
+        oligo_notes: v
+            .get("oligos")
+            .map(|o| strings(o.get("notes")))
+            .unwrap_or_default(),
+    })
+}
+
+/// 1-based inclusive end of a range.
+fn end1(r: Range, len: usize) -> usize {
+    if r.end == 0 { len } else { r.end }
+}
+
+/// The cut in words, as the sequence view numbers bases.
+fn cut_text(g: &ShownGuide) -> String {
+    match g.cut {
+        (Some(t), Some(b)) if t == b => format!("{}", t + 1),
+        (Some(t), Some(b)) => format!("{} / {}", t + 1, b + 1),
+        (Some(t), None) => format!("{} (top)", t + 1),
+        (None, Some(b)) => format!("{} (bottom)", b + 1),
+        (None, None) => "-".to_string(),
+    }
+}
+
+pub fn show(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let Some(doc) = session.document() else {
+        ui.label(RichText::new("Open a construct to design guides for it.").color(t.text_muted));
+        return None;
+    };
+    let len = doc.molecule.len();
+    let selection = doc.selection.filter(|s| !s.is_empty());
+    let nucleases: Vec<String> = snappiesnap_engine::bio::crispr::nuclease::builtin()
+        .keys()
+        .cloned()
+        .collect();
+
+    ui.label(RichText::new("Design guide RNAs").strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Nuclease");
+        egui::ComboBox::from_id_salt("crispr-nuclease")
+            .selected_text(state.nuclease.as_str())
+            .show_ui(ui, |ui| {
+                for n in &nucleases {
+                    ui.selectable_value(&mut state.nuclease, n.clone(), n);
+                }
+            });
+        ui.separator();
+        ui.label("spacer");
+        let spacer = egui::DragValue::new(&mut state.spacer_len)
+            .range(0..=64)
+            .custom_formatter(|n, _| {
+                if n < 1.0 {
+                    "default".to_string()
+                } else {
+                    format!("{n:.0} nt")
+                }
+            });
+        ui.add(spacer)
+            .on_hover_text("0: the length this nuclease normally uses");
+        ui.label("show");
+        ui.add(egui::DragValue::new(&mut state.count).range(1..=500));
+        ui.checkbox(&mut state.u6, "U6")
+            .on_hover_text("Expressed from a U6 promoter: a spacer with TTTT in it is cut short, and one that doesn't start with G gets a G added");
+        ui.separator();
+        ui.label("avoid sites of");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.avoid)
+                .desired_width(120.0)
+                .hint_text("BbsI, BsmBI"),
+        )
+        .on_hover_text("The enzymes the guide vector is cut with: a spacer holding one of their sites would be cut during cloning");
+    });
+    ui.horizontal_wrapped(|ui| {
+        match selection {
+            Some(r) => {
+                ui.checkbox(
+                    &mut state.selection_only,
+                    format!(
+                        "only in {}..{} ({} bp)",
+                        r.start + 1,
+                        end1(r, len),
+                        r.len_on(len)
+                    ),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new(
+                        "The whole molecule. Select a region on the map or in the sequence to \
+                         look only there.",
+                    )
+                    .small()
+                    .color(t.text_muted),
+                );
+            }
+        }
+        if ui.button("Design").clicked() {
+            let target = selection.filter(|_| state.selection_only);
+            action = Some(CrisprAction::Design(state.params(target)));
+        }
+    });
+
+    let Some(results) = &mut state.results else {
+        return action;
+    };
+    ui.add_space(t.spacing);
+    let guides = match results {
+        Ok(g) if !g.is_empty() => g,
+        Ok(_) => {
+            ui.label(
+                RichText::new(
+                    "No guides found here. Widen the region or try a nuclease with a shorter PAM.",
+                )
+                .color(t.text_muted),
+            );
+            return action;
+        }
+        Err(e) => {
+            ui.label(RichText::new(e.as_str()).color(t.error));
+            return action;
+        }
+    };
+    ui.label(
+        RichText::new(format!(
+            "{} possible guides, best first. The score is sequence-based only: it says nothing \
+             about chromatin, expression or delivery. Click a spacer to select it.",
+            state.found
+        ))
+        .small()
+        .color(t.text_muted),
+    );
+    for n in &state.notes {
+        ui.label(RichText::new(n).small().color(t.text_muted));
+    }
+    ui.add_space(t.spacing);
+    egui::Grid::new("crispr-guides")
+        .striped(true)
+        .spacing(vec2(t.spacing * 2.0, t.spacing * 0.6))
+        .show(ui, |ui| {
+            for h in [
+                "Score",
+                "Spacer (5' to 3')",
+                "PAM",
+                "Strand",
+                "Cut",
+                "Break",
+                "GC",
+                "In",
+                "Name",
+                "",
+            ] {
+                ui.label(RichText::new(h).strong());
+            }
+            ui.end_row();
+            for (i, g) in guides.iter_mut().enumerate() {
+                let score = if g.warnings.is_empty() {
+                    RichText::new(format!("{:.0}", g.score))
+                } else {
+                    RichText::new(format!("{:.0} !", g.score)).color(t.error)
+                };
+                let marker = ui.label(score);
+                if !g.warnings.is_empty() {
+                    marker.on_hover_text(g.warnings.join("\n"));
+                }
+                let seq = ui.add(
+                    egui::Label::new(RichText::new(&g.spacer).monospace()).sense(Sense::click()),
+                );
+                let hover = format!(
+                    "{} nt at {}..{}{}",
+                    g.spacer.chars().count(),
+                    g.protospacer.start + 1,
+                    end1(g.protospacer, len),
+                    if g.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", g.warnings.join("\n"))
+                    }
+                );
+                if seq.on_hover_text(hover).clicked() {
+                    action = Some(CrisprAction::Select(g.protospacer));
+                }
+                ui.label(RichText::new(&g.pam).monospace());
+                ui.label(if g.strand == Strand::Reverse {
+                    "reverse"
+                } else {
+                    "forward"
+                });
+                ui.label(cut_text(g));
+                ui.label(&g.overhang);
+                ui.label(format!("{:.0} %", g.gc));
+                let inside = ui.label(if g.in_features.is_empty() {
+                    "-".to_string()
+                } else {
+                    g.in_features.join(", ")
+                });
+                if !g.in_features.is_empty() {
+                    inside.on_hover_text("The features this protospacer overlaps");
+                }
+                // `add_sized`, not `desired_width`: inside a grid cell a text edit is sized
+                // by the column, which the short "Name" header would otherwise set.
+                ui.add_sized(
+                    [120.0, ui.spacing().interact_size.y],
+                    egui::TextEdit::singleline(&mut g.name).id_salt(("crispr-name", i)),
+                )
+                .on_hover_text("The name the guide is kept under; rename it later in Features");
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Keep")
+                        .on_hover_text("Annotate the protospacer on the construct")
+                        .clicked()
+                    {
+                        action = Some(CrisprAction::Add(json!({
+                            "spacer": g.spacer,
+                            "nuclease": state.nuclease,
+                            "name": g.name,
+                            "range": g.protospacer,
+                        })));
+                    }
+                    if let Some((f, r)) = &g.oligos {
+                        let text = format!("{}-F\t{f}\n{}-R\t{r}", g.name, g.name);
+                        let hint = {
+                            let mut lines =
+                                vec![format!("{}-F  {f}", g.name), format!("{}-R  {r}", g.name)];
+                            lines.extend(g.oligo_notes.iter().cloned());
+                            lines.join("\n")
+                        };
+                        if ui.button("Copy oligos").on_hover_text(hint).clicked() {
+                            action = Some(CrisprAction::Copy(text));
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_command_answers() {
+        let mut s = CrisprState::default();
+        let answer = json!({
+            "found": 2,
+            "notes": ["a note"],
+            "guides": [{
+                "name": "grEGFP",
+                "spacer": "GTCAGACTGATCGTACGGAT",
+                "pam": "AGG",
+                "protospacer": {"start": 4, "end": 24},
+                "strand": "forward",
+                "cut": {"top": 21, "bottom": 21, "overhang": {"kind": "blunt"}, "outside": false},
+                "gc_percent": 50.0,
+                "score": 100.0,
+                "in_features": ["EGFP"],
+                "warnings": [],
+                "oligos": {"forward": "CACCG...", "reverse": "AAAC...", "notes": ["n"]},
+            }, {"broken": true}],
+        });
+        s.set_results(Ok(answer));
+        let guides = s.results.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(guides.len(), 1, "the broken row is dropped, not fatal");
+        let g = &guides[0];
+        assert_eq!((g.name.as_str(), g.overhang.as_str()), ("grEGFP", "blunt"));
+        assert_eq!(cut_text(g), "22");
+        assert!(g.oligos.is_some());
+        assert_eq!(s.found, 2);
+        // An error is kept and shown, not swallowed.
+        s.set_results(Err("no".to_string()));
+        assert!(s.results.as_ref().unwrap().is_err());
+    }
+
+    #[test]
+    fn params_follow_the_panel() {
+        let mut s = CrisprState::default();
+        let p = s.params(Some(Range::new(10, 90)));
+        assert_eq!(p["nuclease"], "SpCas9");
+        assert_eq!(p["range"]["start"], 10);
+        assert_eq!(p["avoid"], json!(["BbsI", "BsmBI"]));
+        assert!(p.get("spacer_len").is_none(), "0 means the default");
+        s.spacer_len = 23;
+        s.avoid = " , ".to_string();
+        let p = s.params(None);
+        assert_eq!(p["spacer_len"], 23);
+        assert_eq!(p["avoid"], json!([]));
+        assert!(p.get("range").is_none());
+    }
+
+    /// The panel with real results draws. Set `SNAPPIESNAP_CRISPR_PNG=/path.png` to look.
+    #[test]
+    fn panel_with_results_draws() {
+        use snappiesnap_engine::Document;
+        use snappiesnap_engine::doc::{Alphabet, Molecule, Seq, Topology};
+        let mut x: u32 = 7;
+        let seq: String = (0..800)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                b"ACGT"[((x >> 16) % 4) as usize] as char
+            })
+            .collect();
+        let m = Molecule::new(
+            "m",
+            Seq::new(Alphabet::Dna, seq).unwrap(),
+            Topology::Circular,
+        )
+        .unwrap();
+        let mut session = Session::new();
+        session.open_document(Document::new(m));
+        let mut state = CrisprState {
+            count: 6,
+            ..CrisprState::default()
+        };
+        let answer = session
+            .execute("crispr_guides", state.params(Some(Range::new(100, 300))))
+            .map_err(|e| e.message);
+        state.set_results(answer);
+        assert!(
+            matches!(&state.results, Some(Ok(g)) if !g.is_empty()),
+            "{:?}",
+            state.results
+        );
+        let t = Tokens::light();
+        let image = crate::offscreen::render(
+            1400,
+            360,
+            1.0,
+            |ctx| t.apply(ctx),
+            |ui| {
+                egui::Frame::new().fill(t.panel).show(ui, |ui| {
+                    show(ui, &t, &session, &mut state);
+                });
+            },
+        )
+        .unwrap();
+        if let Ok(path) = std::env::var("SNAPPIESNAP_CRISPR_PNG") {
+            crate::offscreen::write_png(&path, &image).unwrap();
+        }
+    }
+}

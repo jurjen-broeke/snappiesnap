@@ -15,6 +15,7 @@ mod cloning_plan;
 pub mod color_picker;
 #[cfg(not(target_arch = "wasm32"))]
 mod control;
+pub mod crispr_view;
 pub mod enzyme_view;
 pub mod enzymes;
 pub mod experiment_view;

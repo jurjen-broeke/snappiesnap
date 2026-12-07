@@ -62,6 +62,28 @@ fn states() -> Vec<(&'static str, Session)> {
             s.execute("undo", json!({})).unwrap();
             s
         }),
+        ("crispr target", {
+            // A synthetic circular plasmid with one SpCas9 target (protospacer at 35..55,
+            // PAM AGG) inside a feature, and one whose protospacer runs across the origin,
+            // so the guide commands have a document they can really work on.
+            let mut m = mol(
+                "GTACGGATTGGACTACAATACTACAATACTACAATGCATCAGTACGTGCATTCAGAGGACTACAATACTACAATACTACAATGTCAGACTGATC",
+                Alphabet::Dna,
+                Topology::Circular,
+            );
+            m.add_feature(NewFeature {
+                color: None,
+                name: "EGFP".into(),
+                kind: "CDS".into(),
+                strand: Default::default(),
+                segments: vec![Segment {
+                    range: Range::new(31, 65),
+                }],
+                qualifiers: vec![],
+            })
+            .unwrap();
+            with(m)
+        }),
         (
             "protein",
             with(mol("MKV*", Alphabet::Protein, Topology::Linear)),
@@ -302,8 +324,8 @@ fn check_call(s: &mut Session, state_name: &str, id: &str, params: &Value) {
 
 /// Every command documents at least one example, and every example works in at least one of:
 /// no document, a 1 bp molecule, the plasmid (which has unsaved edits, undo/redo history and a
-/// primer), the template with a working primer pair, the history file, the read, or the two
-/// open tabs.
+/// primer), the template with a working primer pair, the history file, the read, the two open
+/// tabs, or the plasmid with a CRISPR target in it.
 #[test]
 fn every_command_has_working_examples() {
     let ids: Vec<(String, Vec<Value>)> = Session::new()
@@ -327,6 +349,7 @@ fn every_command_has_working_examples() {
                             | "read"
                             | "matched reads"
                             | "two tabs"
+                            | "crispr target"
                     )
                 })
                 .collect();
