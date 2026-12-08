@@ -10,6 +10,7 @@ use snappiesnap_bio::structure;
 use snappiesnap_bio::tm::{TmConditions, gc_fraction, tm};
 use snappiesnap_doc::{Alphabet, PrimerId, Range, Seq};
 
+use super::experiment::{Pool, enzyme_pool};
 use super::residue_bytes;
 use crate::{CmdError, CommandSpec, ErrorCode, Session};
 
@@ -74,6 +75,15 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .menu("Primers/Screening Primers…")
         .example(json!({"range": {"start": 20, "end": 40}}))
         .example(json!({"range": {"start": 20, "end": 40}, "unedited": 1, "must_not_amplify": [2], "flank": 20, "min_product": 100, "max_product": 600, "count": 3})),
+        CommandSpec::query(
+            "screening_digest",
+            "Screening Digest",
+            "Cut the screening band so a gel can read the edit when the band's size can't. `forward` and `reverse` are the pair that makes the band — screening_primers designs them, and a single-base edit leaves both clones the same length, which is what this is for. The band is amplified in simulation on the open construct and on every other template (`unedited`, `must_not_amplify`, by open document id), each product is then digested, and the suggestions whose lanes run apart on an agarose gel at `agarose` % are returned best first. A suggestion whose cut *count* differs between the templates has `site_changed: true` and comes first: that is a site the edit itself made or destroyed, and it reads the same whatever the band's length. An uncut lane is also what a failed digest looks like, and such a suggestion says so. `enzymes` limits the search to those names; `set` searches only an enzyme set of the user's own, so every suggestion is one the lab can run, and `include_out_of_stock` widens that and marks the ones needing an enzyme the set hasn't got. Default without either: every enzyme sold by a supplier.",
+            screening_digest,
+        )
+        .menu("Primers/Screening Digest\u{2026}")
+        .example(json!({"forward": "CACCGTTGCATGCAAGCTTG", "reverse": "CAGGGTTTTCCCAGTCACGA"}))
+        .example(json!({"forward": "CACCGTTGCATGCAAGCTTG", "reverse": "CAGGGTTTTCCCAGTCACGA", "enzymes": ["EcoRI", "BamHI"], "agarose": 2.0, "limit": 5})),
         CommandSpec::query(
             "primer_checks",
             "Check Primer Structure",
@@ -470,6 +480,139 @@ fn screening_primers(s: &Session, p: ScreenParams) -> Result<Value, CmdError> {
         "junctions": junctions,
         "notes": report.notes,
     }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScreeningDigestParams {
+    /// The forward primer of the screening pair, 5'->3' (whitespace is ignored).
+    forward: String,
+    /// The reverse primer, 5'->3' as it is ordered.
+    reverse: String,
+    /// The construct before the edit, as an open document's id.
+    unedited: Option<u64>,
+    /// Templates that must give no band — the donor, the empty vector — as open document ids.
+    /// One with no band is left out of the lanes, with the reason: no band already tells it
+    /// apart.
+    #[serde(default)]
+    must_not_amplify: Vec<u64>,
+    /// Agarose, % (default 2, as a band of a few hundred bases is usually run).
+    agarose: Option<f64>,
+    /// 1 (default): single enzymes only; 2: also double digests.
+    max_enzymes: Option<usize>,
+    /// Most fragments per lane (default 6).
+    max_bands: Option<usize>,
+    /// Most suggestions (default 10, at most 20).
+    limit: Option<usize>,
+    /// Longest band the PCR may make (default 1500).
+    max_product: Option<usize>,
+    /// Only these enzymes (names); default: the enzymes of `set`, or every commercially
+    /// available enzyme when no set is given.
+    enzymes: Option<Vec<String>>,
+    /// Search only an enzyme set of the user's own (see `enzyme_sets_list`).
+    set: Option<String>,
+    /// With a `set`, also search outside it, marking those suggestions `in_stock: false`.
+    #[serde(default)]
+    include_out_of_stock: bool,
+}
+
+fn screening_digest(s: &Session, p: ScreeningDigestParams) -> Result<Value, CmdError> {
+    let d = screen::RflpOptions::default();
+    let agarose = p.agarose.unwrap_or(d.agarose);
+    if !agarose.is_finite() || !(0.1..=5.0).contains(&agarose) {
+        return Err(CmdError::invalid_params("agarose must be 0.1-5 %"));
+    }
+    let o = screen::RflpOptions {
+        agarose,
+        max_enzymes: p.max_enzymes.unwrap_or(d.max_enzymes),
+        max_bands: p.max_bands.unwrap_or(d.max_bands),
+        limit: p.limit.unwrap_or(d.limit),
+        max_product: p.max_product.unwrap_or(d.max_product),
+    };
+    // Through Seq so a letter that isn't DNA is an error with the same message as everywhere
+    // else, rather than a primer that silently binds nothing.
+    let forward = Seq::new(Alphabet::Dna, residue_bytes(&p.forward))?;
+    let reverse = Seq::new(Alphabet::Dna, residue_bytes(&p.reverse))?;
+    let (forward, reverse) = (forward.as_bytes().to_vec(), reverse.as_bytes().to_vec());
+    // Every template is fetched before the search runs, so a bad id is an error and not a
+    // half-done answer.
+    let mut held = Vec::new();
+    if let Some(id) = p.unedited {
+        held.push((template(s, id)?, Role::Unedited));
+    }
+    for id in &p.must_not_amplify {
+        held.push((template(s, *id)?, Role::MustNotAmplify));
+    }
+    let counters: Vec<Counter> = held
+        .iter()
+        .map(|(m, role)| Counter {
+            name: m.name().to_string(),
+            molecule: m,
+            role: *role,
+        })
+        .collect();
+    let Pool {
+        pool,
+        in_stock,
+        missing,
+    } = enzyme_pool(
+        s,
+        p.enzymes.as_deref(),
+        p.set.as_deref(),
+        p.include_out_of_stock,
+    )?;
+    let m = s.molecule()?;
+    let report = screen::rflp(m, &counters, [&forward, &reverse], &pool, &o).map_err(|e| {
+        CmdError::new(ErrorCode::InvalidInput, e.to_string()).with_hint(
+            "the pair has to give exactly one band on the open construct: check it with \
+                 the pcr command first",
+        )
+    })?;
+    // A suggestion the lab can run comes before a better-scoring one it can't; `rflp` already
+    // ordered them, and the sort is stable.
+    let runnable = |d: &screen::Digest| {
+        d.enzymes
+            .iter()
+            .all(|n| in_stock.iter().any(|x| x.eq_ignore_ascii_case(n)))
+    };
+    let mut digests = report.digests;
+    if p.set.is_some() && p.include_out_of_stock {
+        digests.sort_by_key(|d| !runnable(d));
+    }
+    let round = |x: f64| (x * 1000.0).round() / 1000.0;
+    let suggestions: Vec<Value> = digests
+        .iter()
+        .map(|d| {
+            let mut v = json!({
+                "enzymes": d.enzymes,
+                "alternatives": d.alternatives,
+                "lanes": d.lanes,
+                "site_changed": d.site_changed,
+                "separation": d.separation.map(round),
+                "score": round(d.score),
+                "notes": d.notes,
+            });
+            if let (Some(o), true) = (v.as_object_mut(), p.set.is_some()) {
+                o.insert("in_stock".into(), json!(runnable(d)));
+            }
+            v
+        })
+        .collect();
+    let mut out = json!({
+        "amplicons": report.amplicons,
+        "enzymes_searched": pool.len(),
+        "agarose": agarose,
+        "suggestions": suggestions,
+        "notes": report.notes,
+    });
+    if let (Some(o), Some(name)) = (out.as_object_mut(), &p.set) {
+        o.insert("set".into(), json!(name));
+        o.insert("in_stock_searched".into(), json!(in_stock.len()));
+        if !missing.is_empty() {
+            o.insert("missing_from_database".into(), json!(missing));
+        }
+    }
+    Ok(out)
 }
 
 /// A designed primer as every primer command writes one.

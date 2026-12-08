@@ -562,39 +562,32 @@ fn ten() -> usize {
     10
 }
 
-fn diagnostic_digest(s: &Session, p: DiagnosticParams) -> Result<Value, CmdError> {
-    use snappiesnap_bio::diagnostic::{MAX_CONSTRUCTS, Options, design};
-    if !p.agarose.is_finite() || !(0.1..=5.0).contains(&p.agarose) {
-        return Err(CmdError::invalid_params("agarose must be 0.1-5 %"));
-    }
-    if !(1..=50).contains(&p.limit) {
-        return Err(CmdError::invalid_params("`limit` must be 1-50"));
-    }
-    let mut ids: Vec<u64> = Vec::new();
-    for id in &p.documents {
-        if !ids.contains(id) {
-            ids.push(*id);
-        }
-    }
-    if ids.is_empty() || ids.len() > MAX_CONSTRUCTS {
-        return Err(CmdError::invalid_params(format!(
-            "give 1 to {MAX_CONSTRUCTS} documents"
-        )));
-    }
-    let mut molecules = Vec::new();
-    for id in &ids {
-        let doc = s.document_by_id(*id).ok_or_else(|| {
-            CmdError::new(ErrorCode::NotFound, format!("document {id} is not open"))
-                .with_hint("the `documents` command lists the open documents and their ids")
-        })?;
-        molecules.push(&doc.molecule);
-    }
+/// The enzymes a digest search may use, and what the user's own set does and doesn't hold.
+pub(super) struct Pool {
+    /// The enzymes to search, the ones named first where several cut the same way.
+    pub pool: Vec<snappiesnap_bio::enzymes::Enzyme>,
+    /// The set's enzymes under their database names; empty when no set was given.
+    pub in_stock: Vec<String>,
+    /// Set entries the enzyme database doesn't know.
+    pub missing: Vec<String>,
+}
+
+/// Choose the enzymes to search: `names` exactly, else the user's own `set` (widened to every
+/// commercial enzyme when `include_out_of_stock`), else every commercially available enzyme.
+///
+/// Shared by every command that designs a digest, so a lab's set means the same everywhere.
+pub(super) fn enzyme_pool(
+    s: &Session,
+    names: Option<&[String]>,
+    set_name: Option<&str>,
+    include_out_of_stock: bool,
+) -> Result<Pool, CmdError> {
     let db = s.enzymes();
     // The enzymes the set holds, by their database name, and the set names the database
     // doesn't know (an enzyme the lab owns under a name we lack: worth saying so).
     let mut in_stock: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    if let Some(name) = &p.set {
+    if let Some(name) = set_name {
         let set = db.set(name).ok_or_else(|| {
             CmdError::new(
                 ErrorCode::NotFound,
@@ -626,7 +619,7 @@ fn diagnostic_digest(s: &Session, p: DiagnosticParams) -> Result<Value, CmdError
     let held = |e: &snappiesnap_bio::enzymes::Enzyme| {
         in_stock.iter().any(|x| x.eq_ignore_ascii_case(&e.name))
     };
-    let pool: Vec<_> = match (&p.enzymes, &p.set) {
+    let pool: Vec<_> = match (names, set_name) {
         (Some(names), _) => {
             let mut pool = Vec::new();
             for n in names {
@@ -638,7 +631,7 @@ fn diagnostic_digest(s: &Session, p: DiagnosticParams) -> Result<Value, CmdError
             pool
         }
         // A set says what is at hand, so being sold commercially doesn't come into it.
-        (None, Some(_)) if !p.include_out_of_stock => {
+        (None, Some(_)) if !include_out_of_stock => {
             db.enzymes.iter().filter(|e| held(e)).cloned().collect()
         }
         (None, Some(_)) => db
@@ -662,6 +655,50 @@ fn diagnostic_digest(s: &Session, p: DiagnosticParams) -> Result<Value, CmdError
         .collect();
     pool.sort_by_key(|a| a.0);
     let pool: Vec<_> = pool.into_iter().map(|(_, e)| e).collect();
+    Ok(Pool {
+        pool,
+        in_stock,
+        missing,
+    })
+}
+
+fn diagnostic_digest(s: &Session, p: DiagnosticParams) -> Result<Value, CmdError> {
+    use snappiesnap_bio::diagnostic::{MAX_CONSTRUCTS, Options, design};
+    if !p.agarose.is_finite() || !(0.1..=5.0).contains(&p.agarose) {
+        return Err(CmdError::invalid_params("agarose must be 0.1-5 %"));
+    }
+    if !(1..=50).contains(&p.limit) {
+        return Err(CmdError::invalid_params("`limit` must be 1-50"));
+    }
+    let mut ids: Vec<u64> = Vec::new();
+    for id in &p.documents {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    if ids.is_empty() || ids.len() > MAX_CONSTRUCTS {
+        return Err(CmdError::invalid_params(format!(
+            "give 1 to {MAX_CONSTRUCTS} documents"
+        )));
+    }
+    let mut molecules = Vec::new();
+    for id in &ids {
+        let doc = s.document_by_id(*id).ok_or_else(|| {
+            CmdError::new(ErrorCode::NotFound, format!("document {id} is not open"))
+                .with_hint("the `documents` command lists the open documents and their ids")
+        })?;
+        molecules.push(&doc.molecule);
+    }
+    let Pool {
+        pool,
+        in_stock,
+        missing,
+    } = enzyme_pool(
+        s,
+        p.enzymes.as_deref(),
+        p.set.as_deref(),
+        p.include_out_of_stock,
+    )?;
     let opts = Options {
         agarose: p.agarose,
         max_enzymes: p.max_enzymes,

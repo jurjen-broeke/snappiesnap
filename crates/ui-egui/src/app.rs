@@ -3667,6 +3667,19 @@ impl App {
                     .map_err(|e| e.message);
                 self.primer_design.set_screen(region, answer);
             }
+            Some(DesignAction::Digest(params)) => {
+                // The band is named by its forward primer, so the table says which pair it is.
+                let key = params
+                    .get("forward")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let answer = self
+                    .session
+                    .execute("screening_digest", params)
+                    .map_err(|e| e.message);
+                self.primer_design.set_digest(key, answer);
+            }
             Some(DesignAction::Add(pair)) => {
                 for (name, residues) in pair {
                     self.run("add_primer", json!({ "name": name, "residues": residues }));

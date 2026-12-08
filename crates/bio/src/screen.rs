@@ -29,6 +29,17 @@
 //! the left junction and one across the right, which is how the two ends of an insert are
 //! checked at the bench anyway. A short edit gets a single amplicon across the whole of it.
 //!
+//! # Cutting the band when its size can't tell you anything
+//!
+//! A substitution, and any edit too small to move a band, leaves the two amplicons the same
+//! length. The bench answer is RFLP: cut the band with an enzyme whose site the edit made or
+//! destroyed, and read the fragments instead of the product. [`rflp`] does that — it runs the
+//! screening PCR on every template, then hands the amplicons to [`crate::diagnostic`], which
+//! already knows how to pick enzymes whose digests separate on a gel. A suggestion whose cut
+//! *count* differs between the templates is marked [`Digest::site_changed`] and sorted first:
+//! that is a site the edit itself made or destroyed, and it reads the same however long the
+//! band is, unlike a difference that depends only on the amplicon's length.
+//!
 //! # What this does not do
 //!
 //! Band sizes are the lengths of the products, not what a particular gel will resolve;
@@ -42,7 +53,9 @@ use serde::Serialize;
 use snappiesnap_doc::{Molecule, Range, Topology};
 
 use crate::design::{DesignError, DesignOptions, Designed, design};
-use crate::pcr::{Product, pcr};
+use crate::diagnostic;
+use crate::enzymes::Enzyme;
+use crate::pcr::{Product, pcr, product_molecule};
 
 /// Bases either side of the changed stretch that the primers keep clear of, unless the caller
 /// asks for another margin. Enough that a Sanger read of the band is clean over the junction.
@@ -540,6 +553,7 @@ fn sizes(lengths: &[usize]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enzymes::Enzyme;
     use snappiesnap_doc::{Alphabet, Seq};
 
     /// Deterministic filler, so every run designs the same primers.
@@ -788,6 +802,249 @@ mod tests {
         assert!(p.bands.is_empty());
     }
 
+    fn enzymes() -> Vec<Enzyme> {
+        vec![
+            Enzyme::parse("EcoRI", "G^AATTC", true).unwrap(),
+            Enzyme::parse("BamHI", "G^GATCC", true).unwrap(),
+            Enzyme::parse("HindIII", "A^AGCTT", true).unwrap(),
+        ]
+    }
+
+    /// A construct whose single-base edit destroys an EcoRI site at 350.
+    ///
+    /// The band runs 200..702, so the site sits 151 bases into it: the parent's band is cut
+    /// into 351 and 151, and the edited one isn't cut at all. That is the classic RFLP
+    /// genotyping read-out, and the one a band size alone cannot give, since both bands are
+    /// 502 bp.
+    struct Rflps {
+        parent: Molecule,
+        edited: Molecule,
+        forward: Vec<u8>,
+        reverse: Vec<u8>,
+    }
+
+    fn rflp_fixture() -> Rflps {
+        let filler = bases(11, 900);
+        let mut parent: Vec<char> = filler.chars().collect();
+        for (i, c) in "GAATTC".chars().enumerate() {
+            parent[350 + i] = c;
+        }
+        let parent: String = parent.into_iter().collect();
+        assert_eq!(parent.matches("GAATTC").count(), 1, "one site, planted");
+        // The edit: the site's last base, C -> A, so EcoRI no longer reads it.
+        let mut edited: Vec<char> = parent.chars().collect();
+        edited[355] = 'A';
+        let edited: String = edited.into_iter().collect();
+        assert_eq!(edited.matches("GAATTC").count(), 0);
+        let rc = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .rev()
+                .map(|b| match b {
+                    b'A' => b'T',
+                    b'T' => b'A',
+                    b'C' => b'G',
+                    _ => b'C',
+                })
+                .collect()
+        };
+        Rflps {
+            parent: mol("parent", &parent, Topology::Linear),
+            edited: mol("edited", &edited, Topology::Linear),
+            forward: parent[200..222].bytes().collect(),
+            reverse: rc(&parent[680..702]),
+        }
+    }
+
+    /// The point of cutting the band: both are 502 bp, and the digest still tells them apart.
+    #[test]
+    fn a_site_the_edit_destroyed_tells_the_bands_apart() {
+        let f = rflp_fixture();
+        let counters = [Counter {
+            name: "parent".to_string(),
+            molecule: &f.parent,
+            role: Role::Unedited,
+        }];
+        let r = rflp(
+            &f.edited,
+            &counters,
+            [&f.forward, &f.reverse],
+            &enzymes(),
+            &RflpOptions::default(),
+        )
+        .unwrap();
+        // Both bands are the same length, which is why the size alone says nothing.
+        assert_eq!(r.amplicons.len(), 2);
+        assert_eq!(r.amplicons[0].length, Some(502));
+        assert_eq!(r.amplicons[1].length, Some(502));
+
+        let d = r.digests.first().expect("a digest");
+        assert_eq!(d.enzymes, vec!["EcoRI".to_string()]);
+        assert!(d.site_changed, "{d:?}");
+        // The edited band is left whole; the parent's is cut into 351 and 151.
+        let edited = d.lanes.iter().find(|l| l.template == "edited").unwrap();
+        let parent = d.lanes.iter().find(|l| l.template == "parent").unwrap();
+        assert_eq!(edited.fragments, vec![502]);
+        assert_eq!(parent.fragments, vec![351, 151]);
+        assert_eq!(parent.role, Role::Unedited);
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("made or destroyed its site")),
+            "{:?}",
+            r.notes
+        );
+        // An uncut lane is also what a failed digest looks like, and the digest says so.
+        assert!(
+            d.notes.iter().any(|n| n.contains("run a control")),
+            "{:?}",
+            d.notes
+        );
+    }
+
+    /// The same the other way round: an edit that *makes* a site is read just as well.
+    #[test]
+    fn a_site_the_edit_made_is_read_the_same_way() {
+        let f = rflp_fixture();
+        // Swap the roles: the parent is now the construct and the edited one the counter, so
+        // the site is gained rather than lost.
+        let counters = [Counter {
+            name: "before".to_string(),
+            molecule: &f.edited,
+            role: Role::Unedited,
+        }];
+        let r = rflp(
+            &f.parent,
+            &counters,
+            [&f.forward, &f.reverse],
+            &enzymes(),
+            &RflpOptions::default(),
+        )
+        .unwrap();
+        let d = r.digests.first().expect("a digest");
+        assert!(d.site_changed);
+        assert_eq!(d.enzymes, vec!["EcoRI".to_string()]);
+        let made = d.lanes.iter().find(|l| l.template == "parent").unwrap();
+        assert_eq!(made.fragments, vec![351, 151]);
+    }
+
+    /// A template the primers don't amplify is left out of the digest, with the reason: it is
+    /// already told apart by having no band at all.
+    #[test]
+    fn a_template_with_no_band_is_left_out_and_said_so() {
+        let f = rflp_fixture();
+        let other = mol("elsewhere", &bases(77, 400), Topology::Circular);
+        let counters = [
+            Counter {
+                name: "parent".to_string(),
+                molecule: &f.parent,
+                role: Role::Unedited,
+            },
+            Counter {
+                name: "donor".to_string(),
+                molecule: &other,
+                role: Role::MustNotAmplify,
+            },
+        ];
+        let r = rflp(
+            &f.edited,
+            &counters,
+            [&f.forward, &f.reverse],
+            &enzymes(),
+            &RflpOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r.amplicons.len(), 3);
+        assert_eq!(r.amplicons[2].length, None);
+        assert!(
+            r.notes.iter().any(|n| n.contains("donor gives no band")),
+            "{:?}",
+            r.notes
+        );
+        // Only the two bands that exist are in the lanes.
+        assert!(r.digests.iter().all(|d| d.lanes.len() == 2));
+    }
+
+    /// With only the construct there is one lane: a pattern that confirms it, not one that
+    /// tells two apart, and the report says which it is.
+    #[test]
+    fn one_band_alone_is_a_confirmation_not_a_comparison() {
+        let f = rflp_fixture();
+        let r = rflp(
+            &f.parent,
+            &[],
+            [&f.forward, &f.reverse],
+            &enzymes(),
+            &RflpOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r.amplicons.len(), 1);
+        assert!(
+            r.digests
+                .iter()
+                .all(|d| d.lanes.len() == 1 && !d.site_changed)
+        );
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("not one that tells two apart")),
+            "{:?}",
+            r.notes
+        );
+    }
+
+    /// No band, several bands, short primers, absurd limits: errors with a reason, never a
+    /// panic.
+    #[test]
+    fn the_band_to_cut_is_checked() {
+        let f = rflp_fixture();
+        let o = RflpOptions::default();
+        // Primers that bind nothing.
+        let none: Vec<u8> = b"TTTTTTTTTTTTTTTTTTTT".to_vec();
+        let err = rflp(&f.edited, &[], [&none, &none], &enzymes(), &o).unwrap_err();
+        assert!(format!("{err}").contains("no band"), "{err}");
+        // A primer too short to place.
+        let short: Vec<u8> = b"ACGTA".to_vec();
+        let err = rflp(&f.edited, &[], [&short, &f.reverse], &enzymes(), &o).unwrap_err();
+        assert!(format!("{err}").contains("at least 10 bases"), "{err}");
+        // A template with the same stretch twice makes two bands, which can't be read.
+        let twice = mol(
+            "twice",
+            &format!("{}{}", f.parent.seq().as_str(), f.parent.seq().as_str()),
+            Topology::Linear,
+        );
+        let err = rflp(&twice, &[], [&f.forward, &f.reverse], &enzymes(), &o).unwrap_err();
+        assert!(format!("{err}").contains("bands"), "{err}");
+        for limit in [0, MAX_DIGESTS + 1] {
+            let o = RflpOptions {
+                limit,
+                ..RflpOptions::default()
+            };
+            assert!(rflp(&f.edited, &[], [&f.forward, &f.reverse], &enzymes(), &o).is_err());
+        }
+        // Nothing to cut with is an empty answer, not an error.
+        let r = rflp(
+            &f.edited,
+            &[],
+            [&f.forward, &f.reverse],
+            &[],
+            &RflpOptions::default(),
+        )
+        .unwrap();
+        assert!(r.digests.is_empty());
+        // An empty construct.
+        let empty = mol("e", "", Topology::Linear);
+        assert!(
+            rflp(
+                &empty,
+                &[],
+                [&f.forward, &f.reverse],
+                &enzymes(),
+                &RflpOptions::default()
+            )
+            .is_err()
+        );
+    }
+
     /// Hostile options and sizes: every one an error or an empty answer, none a panic.
     #[test]
     fn absurd_inputs_give_errors_not_panics() {
@@ -854,4 +1111,283 @@ mod tests {
         .unwrap();
         assert!(screen(&aa, Range::new(0, 5), &[], &Options::default()).is_err());
     }
+}
+
+/// Most suggestions [`rflp`] returns.
+pub const MAX_DIGESTS: usize = 20;
+/// Suggestions asked of [`crate::diagnostic`] before the ones reading a changed site are
+/// lifted above the rest.
+const DIGESTS_CONSIDERED: usize = 50;
+
+/// What to look for when cutting the band.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RflpOptions {
+    /// Agarose, %, which sets what the gel separates.
+    pub agarose: f64,
+    /// 1: single enzymes only; 2: also double digests.
+    pub max_enzymes: usize,
+    /// Most fragments per lane.
+    pub max_bands: usize,
+    /// Most suggestions returned.
+    pub limit: usize,
+    /// Longest band the PCR is allowed to make.
+    pub max_product: usize,
+}
+
+impl Default for RflpOptions {
+    fn default() -> Self {
+        RflpOptions {
+            agarose: 2.0,
+            max_enzymes: 1,
+            max_bands: 6,
+            limit: 10,
+            max_product: DEFAULT_MAX_PRODUCT,
+        }
+    }
+}
+
+/// What one template's band is, before it is cut.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Amplicon {
+    pub template: String,
+    pub role: Role,
+    /// The band this template gives, or `None` when the primers make none on it.
+    pub length: Option<usize>,
+}
+
+/// One template's lane after the digest.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Lane {
+    pub template: String,
+    pub role: Role,
+    /// The band before cutting.
+    pub amplicon: usize,
+    /// What it becomes, largest first.
+    pub fragments: Vec<usize>,
+}
+
+/// One enzyme, or pair, that tells the bands apart once they are cut.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Digest {
+    pub enzymes: Vec<String>,
+    /// Enzymes that cut the same way as each of `enzymes`, in the same order.
+    pub alternatives: Vec<Vec<String>>,
+    pub lanes: Vec<Lane>,
+    /// The templates are cut a different number of times: the edit made or destroyed this
+    /// site. That read-out does not depend on the band's length, so it is the one to trust.
+    pub site_changed: bool,
+    /// How far apart the lanes run, as a fraction of the gel's length; `None` when there is
+    /// only one lane.
+    pub separation: Option<f64>,
+    pub score: f64,
+    pub notes: Vec<String>,
+}
+
+/// Everything one RFLP screen found.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Rflp {
+    pub amplicons: Vec<Amplicon>,
+    /// Best first: suggestions reading a site the edit changed come before the rest.
+    pub digests: Vec<Digest>,
+    pub notes: Vec<String>,
+}
+
+/// Cut the screening band to tell the clones apart when its size cannot.
+///
+/// `primers` are the pair the band comes from — [`screen`] designs them — and `enzymes` the
+/// ones to try, which is where a lab's own enzyme set goes.
+pub fn rflp(
+    m: &Molecule,
+    counters: &[Counter],
+    primers: [&[u8]; 2],
+    enzymes: &[Enzyme],
+    o: &RflpOptions,
+) -> Result<Rflp, ScreenError> {
+    let invalid = |s: String| ScreenError::Invalid(s);
+    if m.is_empty() || !m.seq().alphabet().is_nucleotide() {
+        return Err(invalid(
+            "the construct has to be a DNA sequence with something in it".to_string(),
+        ));
+    }
+    if counters.len() > MAX_COUNTERS {
+        return Err(invalid(format!(
+            "{MAX_COUNTERS} other templates at most, not {}",
+            counters.len()
+        )));
+    }
+    if o.limit == 0 || o.limit > MAX_DIGESTS {
+        return Err(invalid(format!("ask for 1 to {MAX_DIGESTS} suggestions")));
+    }
+    if primers.iter().any(|p| p.len() < 10) {
+        return Err(invalid(
+            "each primer needs at least 10 bases to find its site".to_string(),
+        ));
+    }
+
+    let mut notes = Vec::new();
+    let mut amplicons = Vec::new();
+    let mut molecules: Vec<Molecule> = Vec::new();
+    let mut roles: Vec<(String, Role)> = Vec::new();
+
+    // The construct itself has to give exactly one band, or there is nothing to cut.
+    let here = pcr(m, primers, None, o.max_product.max(1));
+    let [product] = here.as_slice() else {
+        return Err(invalid(match here.len() {
+            0 => format!(
+                "these primers make no band on {}, so there is nothing to cut",
+                m.name()
+            ),
+            n => format!(
+                "these primers make {n} bands on {}: a digest of a mixture can't be read",
+                m.name()
+            ),
+        }));
+    };
+    amplicons.push(Amplicon {
+        template: m.name().to_string(),
+        role: Role::Other,
+        length: Some(product.length),
+    });
+    molecules.push(
+        product_molecule(m, product, ["forward", "reverse"], m.name())
+            .map_err(|e| invalid(e.to_string()))?,
+    );
+    roles.push((m.name().to_string(), Role::Other));
+
+    for c in counters {
+        let got = pcr(c.molecule, primers, None, o.max_product.max(1));
+        let length = match got.as_slice() {
+            [one] => Some(one.length),
+            _ => None,
+        };
+        amplicons.push(Amplicon {
+            template: c.name.clone(),
+            role: c.role,
+            length,
+        });
+        match got.as_slice() {
+            [one] => {
+                molecules.push(
+                    product_molecule(c.molecule, one, ["forward", "reverse"], &c.name)
+                        .map_err(|e| invalid(e.to_string()))?,
+                );
+                roles.push((c.name.clone(), c.role));
+            }
+            [] => notes.push(format!(
+                "{} gives no band with these primers, so a digest says nothing about it: it is \
+                 told apart by having no band at all",
+                c.name
+            )),
+            many => notes.push(format!(
+                "{} gives {} bands with these primers, too many to cut and read, so it was left \
+                 out of the digest",
+                c.name,
+                many.len()
+            )),
+        }
+    }
+
+    if molecules.len() > diagnostic::MAX_CONSTRUCTS {
+        return Err(invalid(format!(
+            "{} bands at once is more than a gel comparison handles",
+            molecules.len()
+        )));
+    }
+    let refs: Vec<&Molecule> = molecules.iter().collect();
+    let found = diagnostic::design(
+        &refs,
+        enzymes,
+        &diagnostic::Options {
+            agarose: o.agarose,
+            max_enzymes: o.max_enzymes,
+            max_bands: o.max_bands,
+            limit: DIGESTS_CONSIDERED,
+        },
+    )
+    .map_err(invalid)?;
+
+    let mut digests: Vec<Digest> = found
+        .into_iter()
+        .filter_map(|f| {
+            // Each amplicon is linear, so a lane's fragment count is its cuts plus one: when
+            // the counts differ, the edit itself made or destroyed the site.
+            let counts: std::collections::BTreeSet<usize> =
+                f.fragments.iter().map(Vec::len).collect();
+            let site_changed = counts.len() > 1;
+            let lanes: Vec<Lane> = roles
+                .iter()
+                .zip(&f.fragments)
+                .map(|((name, role), fragments)| Lane {
+                    template: name.clone(),
+                    role: *role,
+                    amplicon: fragments.iter().sum(),
+                    fragments: fragments.clone(),
+                })
+                .collect();
+            (lanes.len() == f.fragments.len()).then_some(Digest {
+                enzymes: f.enzymes,
+                alternatives: f.alternatives,
+                site_changed,
+                separation: f.separation,
+                score: f.score,
+                notes: f.notes,
+                lanes,
+            })
+        })
+        .collect();
+    // A changed site reads the same whatever the band's length, so it comes first whatever
+    // the gel score says.
+    digests.sort_by(|a, b| {
+        b.site_changed
+            .cmp(&a.site_changed)
+            .then(b.score.total_cmp(&a.score))
+    });
+    digests.truncate(o.limit);
+
+    if let Some(d) = digests.first()
+        && d.site_changed
+    {
+        let who: Vec<String> = d
+            .lanes
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}: {} cuts",
+                    l.template,
+                    l.fragments.len().saturating_sub(1)
+                )
+            })
+            .collect();
+        notes.push(format!(
+            "{} cuts the templates a different number of times ({}), so the edit made or \
+             destroyed its site: that read-out holds whatever the band's length",
+            d.enzymes.join(" + "),
+            who.join(", ")
+        ));
+    } else if !digests.is_empty() && molecules.len() > 1 {
+        notes.push(
+            "no enzyme's site is made or destroyed by the edit, so these digests tell the bands \
+             apart only by their length: check that the lengths really differ before trusting \
+             one"
+            .to_string(),
+        );
+    }
+    if molecules.len() == 1 {
+        notes.push(
+            "only one band was cut, so this is a pattern that confirms a construct, not one \
+             that tells two apart: open the construct before the edit in another tab to \
+             compare"
+                .to_string(),
+        );
+    }
+    notes.push(
+        "fragment sizes are lengths, not what a gel will resolve; a digest is worth checking \
+         against the band it will really be run on"
+            .to_string(),
+    );
+    Ok(Rflp {
+        amplicons,
+        digests,
+        notes,
+    })
 }

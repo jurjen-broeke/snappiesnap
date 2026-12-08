@@ -15,6 +15,8 @@ pub enum DesignAction {
     Design(Value),
     /// Run `screening_primers` with these params.
     Screen(Value),
+    /// Run `screening_digest` with these params: cut the band one pair makes.
+    Digest(Value),
     /// Keep a pair: (name, residues) for the forward and reverse primer.
     Add([(String, String); 2]),
     /// Select a range of the molecule.
@@ -74,6 +76,33 @@ pub struct ShownJunction {
     pub problem: Option<String>,
 }
 
+/// One template's lane once the band is cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownLane {
+    pub template: String,
+    pub role: String,
+    pub amplicon: usize,
+    pub fragments: Vec<usize>,
+}
+
+/// One enzyme, or pair, that tells the cut bands apart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownDigest {
+    pub enzymes: Vec<String>,
+    pub alternatives: Vec<Vec<String>>,
+    pub lanes: Vec<ShownLane>,
+    /// The templates are cut a different number of times: the edit changed this site.
+    pub site_changed: bool,
+    pub notes: Vec<String>,
+}
+
+/// What cutting one screening band found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Digest {
+    pub suggestions: Vec<ShownDigest>,
+    pub notes: Vec<String>,
+}
+
 /// What one screen found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -100,6 +129,8 @@ pub struct DesignState {
     pub screen_max: usize,
     /// The region the screen is for, and what it found.
     pub screen_results: Option<(Range, Result<Screen, String>)>,
+    /// The pair whose band was cut (its forward primer), and what the digest search found.
+    pub digest_results: Option<(String, Result<Digest, String>)>,
 }
 
 impl Default for DesignState {
@@ -117,6 +148,7 @@ impl Default for DesignState {
             screen_min: snappiesnap_engine::bio::screen::DEFAULT_MIN_PRODUCT,
             screen_max: snappiesnap_engine::bio::screen::DEFAULT_MAX_PRODUCT,
             screen_results: None,
+            digest_results: None,
         }
     }
 }
@@ -150,6 +182,35 @@ impl DesignState {
             o.insert("unedited".to_string(), json!(id));
         }
         p
+    }
+
+    /// The `screening_digest` params for one screening pair.
+    ///
+    /// The same templates the screen was run against: an enzyme is only worth suggesting if it
+    /// tells those apart.
+    pub fn digest_params(&self, forward: &str, reverse: &str) -> Value {
+        let mut p = json!({
+            "forward": forward,
+            "reverse": reverse,
+            "must_not_amplify": self.screen_against.iter().copied().collect::<Vec<u64>>(),
+        });
+        if let (Some(id), Some(o)) = (self.screen_unedited, p.as_object_mut()) {
+            o.insert("unedited".to_string(), json!(id));
+        }
+        p
+    }
+
+    /// Keep what `screening_digest` answered for the pair whose forward primer is `key`.
+    pub fn set_digest(&mut self, key: String, answer: Result<Value, String>) {
+        let parsed = answer.map(|v| Digest {
+            notes: strings(v.get("notes")),
+            suggestions: v
+                .get("suggestions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(parse_digest).collect())
+                .unwrap_or_default(),
+        });
+        self.digest_results = Some((key, parsed));
     }
 
     /// Keep what `screening_primers` answered for `region`.
@@ -235,6 +296,47 @@ fn parse_screen_pair(v: &Value) -> Option<ShownScreenPair> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         warnings: strings(v.get("warnings")),
+    })
+}
+
+fn lengths(v: Option<&Value>) -> Vec<usize> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_lane(v: &Value) -> Option<ShownLane> {
+    Some(ShownLane {
+        template: v.get("template")?.as_str()?.to_string(),
+        role: v.get("role")?.as_str()?.to_string(),
+        amplicon: v.get("amplicon")?.as_u64()? as usize,
+        fragments: lengths(v.get("fragments")),
+    })
+}
+
+fn parse_digest(v: &Value) -> Option<ShownDigest> {
+    Some(ShownDigest {
+        enzymes: strings(v.get("enzymes")),
+        alternatives: v
+            .get("alternatives")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|x| strings(Some(x))).collect())
+            .unwrap_or_default(),
+        lanes: v
+            .get("lanes")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(parse_lane).collect())
+            .unwrap_or_default(),
+        site_changed: v
+            .get("site_changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        notes: strings(v.get("notes")),
     })
 }
 
@@ -691,6 +793,18 @@ pub fn show_screen(
                             t.text_muted
                         }));
                     }
+                    if ui
+                        .small_button("Cut the band")
+                        .on_hover_text(
+                            "Find an enzyme whose digest of this band tells the clones apart: \
+                             the read-out when both bands are the same size",
+                        )
+                        .clicked()
+                    {
+                        action = Some(DesignAction::Digest(
+                            state.digest_params(&p.forward.residues, &p.reverse.residues),
+                        ));
+                    }
                     if ui.small_button("Add pair").clicked() {
                         action = Some(DesignAction::Add([
                             (
@@ -711,7 +825,101 @@ pub fn show_screen(
         // These lines are long; wrap them so a narrow Primers tab doesn't cut them off.
         ui.add(egui::Label::new(RichText::new(n).small().color(t.text_muted)).wrap());
     }
+    show_digest(ui, t, state);
     action
+}
+
+/// The digest of one screening band, under the screen that designed it.
+fn show_digest(ui: &mut Ui, t: &Tokens, state: &DesignState) {
+    let Some((key, result)) = &state.digest_results else {
+        return;
+    };
+    ui.add_space(t.spacing);
+    ui.label(RichText::new("Cutting the band").strong());
+    let digest = match result {
+        Ok(d) => d,
+        Err(e) => {
+            ui.label(RichText::new(e).color(t.error));
+            return;
+        }
+    };
+    ui.label(
+        RichText::new(format!("Of the band from {key}."))
+            .small()
+            .color(t.text_muted),
+    );
+    if digest.suggestions.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "No enzyme cuts this band into lanes that run apart. Sequencing across the \
+                     change is the read-out then.",
+                )
+                .small()
+                .color(t.warning),
+            )
+            .wrap(),
+        );
+    }
+    let templates: Vec<String> = digest
+        .suggestions
+        .first()
+        .map(|d| d.lanes.iter().map(|l| l.template.clone()).collect())
+        .unwrap_or_default();
+    if !digest.suggestions.is_empty() {
+        egui::Grid::new("screen-digest")
+            .striped(true)
+            .spacing(vec2(t.spacing * 2.0, t.spacing * 0.6))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Enzyme").strong());
+                for name in &templates {
+                    ui.label(RichText::new(name).strong());
+                }
+                ui.label(RichText::new("Reads").strong());
+                ui.end_row();
+                for d in &digest.suggestions {
+                    let r = ui.label(RichText::new(d.enzymes.join(" + ")).monospace().small());
+                    let also: Vec<String> = d
+                        .alternatives
+                        .iter()
+                        .filter(|a| !a.is_empty())
+                        .map(|a| a.join(", "))
+                        .collect();
+                    if !also.is_empty() {
+                        r.on_hover_text(format!("Cuts the same way: {}", also.join("; ")));
+                    }
+                    for name in &templates {
+                        let lane = d.lanes.iter().find(|l| &l.template == name);
+                        let text = lane.map_or_else(
+                            || "-".to_string(),
+                            |l| {
+                                l.fragments
+                                    .iter()
+                                    .map(|n| format!("{n}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" + ")
+                                    + " bp"
+                            },
+                        );
+                        ui.label(RichText::new(text).small().color(t.text_muted));
+                    }
+                    // A changed site is the read-out to trust: it holds whatever the band's
+                    // length, so it is named rather than left to be worked out from the lanes.
+                    let (text, colour) = match d.site_changed {
+                        true => ("a site the edit changed", t.text),
+                        false => ("band lengths only", t.text_muted),
+                    };
+                    let r = ui.label(RichText::new(text).small().color(colour));
+                    if !d.notes.is_empty() {
+                        r.on_hover_text(d.notes.join("\n"));
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+    for n in &digest.notes {
+        ui.add(egui::Label::new(RichText::new(n).small().color(t.text_muted)).wrap());
+    }
 }
 
 #[cfg(test)]
@@ -801,11 +1009,37 @@ mod tests {
         assert_eq!(parent_band.lengths.len(), 1);
         assert_eq!(p.product, Some(parent_band.lengths[0] + 200));
         assert!(donor_band.lengths.is_empty());
+        let (forward, reverse) = (p.forward.residues.clone(), p.reverse.residues.clone());
+
+        // Cut that band: here the lengths already differ, so what the digest adds is a pattern
+        // to check the clone against rather than a changed site.
+        let mut params = state.digest_params(&forward, &reverse);
+        params["enzymes"] = json!([
+            "EcoRI", "BamHI", "HindIII", "PstI", "XhoI", "AluI", "HaeIII"
+        ]);
+        let answer = session
+            .execute("screening_digest", params)
+            .map_err(|e| e.message);
+        state.set_digest(forward, answer);
+        let Some((_, Ok(digest))) = &state.digest_results else {
+            panic!("{:?}", state.digest_results)
+        };
+        for d in &digest.suggestions {
+            assert_eq!(
+                d.lanes.len(),
+                2,
+                "the donor gives no band, so it has no lane"
+            );
+            for l in &d.lanes {
+                // Every lane's fragments add up to the band they came from.
+                assert_eq!(l.fragments.iter().sum::<usize>(), l.amplicon);
+            }
+        }
 
         let t = Tokens::light();
         let image = crate::offscreen::render(
             820,
-            480,
+            760,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {

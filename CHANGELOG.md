@@ -4,6 +4,15 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.54.0 (2026-12-08)
+
+### Added
+
+- **Screening digest: cut the band when its size says nothing.** A single-base edit gives a band the same length in every clone, so the gel cannot read it. The new Cut the band button, beside each pair in the Screen clones block, searches for a restriction enzyme whose digest of that band tells the clones apart, and shows the lanes you will see: this clone 502 bp uncut, the parent 351 + 151 bp.
+- **The site the edit itself changed comes first.** A suggestion that cuts the templates a different number of times is marked as reading a changed site and sorted above the rest: that read-out holds whatever the band's length, unlike one that depends only on the sizes. An uncut lane is also what a failed digest looks like, and the suggestion says so rather than leaving it to be found out at the bench.
+- **Only enzymes you can run.** The search uses the same enzyme pool as Diagnostic Digest: every commercially available enzyme, a list of your own, or an enzyme set of the lab's, so nothing is suggested that the freezer hasn't got.
+- **Also available headless** as the `screening_digest` command, for MCP and the control channel.
+
 ## 0.53.0 (2026-12-08)
 
 ### Added

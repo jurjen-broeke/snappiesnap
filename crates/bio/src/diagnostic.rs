@@ -314,32 +314,51 @@ pub fn design(
     }
     // cuts[m][e]
     let all: Vec<Vec<Vec<usize>>> = molecules.iter().map(|m| cuts(m, &reps)).collect();
-    let lanes_for = |set: &[usize]| -> Option<Vec<Vec<usize>>> {
-        molecules
-            .iter()
-            .zip(&all)
-            .map(|(m, per)| {
-                let mut c: Vec<usize> = Vec::new();
-                for &e in set {
-                    c = merge(&c, per.get(e)?);
+    // Lanes, and the names of any construct the set doesn't cut.
+    let lanes_for = |set: &[usize]| -> Option<(Vec<Vec<usize>>, Vec<String>)> {
+        let mut lanes = Vec::with_capacity(molecules.len());
+        let mut uncut = Vec::new();
+        for (m, per) in molecules.iter().zip(&all) {
+            let mut c: Vec<usize> = Vec::new();
+            for &e in set {
+                c = merge(&c, per.get(e)?);
+            }
+            let circular = m.topology() == Topology::Circular;
+            if c.is_empty() {
+                // A linear construct that isn't cut still runs, as one band of its full
+                // length, and when an edit destroys a site that band *is* the answer. A
+                // circular one doesn't: uncut plasmid is supercoiled and runs nothing like
+                // its length, so there is no size to compare.
+                if circular {
+                    return None;
                 }
-                (!c.is_empty()).then(|| fragments(m.len(), m.topology() == Topology::Circular, &c))
-            })
-            .collect()
+                uncut.push(m.name().to_string());
+            }
+            lanes.push(fragments(m.len(), circular, &c));
+        }
+        // Every construct uncut is no digest at all.
+        (uncut.len() < molecules.len()).then_some((lanes, uncut))
     };
     // With each suggestion: its sites' specificity and its enzymes' places in `enzymes`.
     let mut found: Vec<(Suggestion, f64, Vec<usize>)> = Vec::new();
     let mut consider = |set: &[usize]| {
-        let Some(lanes) = lanes_for(set) else {
+        let Some((lanes, uncut)) = lanes_for(set) else {
             return;
         };
         if let Some(Judgement {
             score,
             separation,
             closest,
-            notes,
+            mut notes,
         }) = judge(&lanes, opts, set.len() > 1)
         {
+            if !uncut.is_empty() {
+                notes.push(format!(
+                    "{} isn't cut, so its lane is the uncut band: run a control, or a digest \
+                     that failed reads as that construct",
+                    uncut.join(", ")
+                ));
+            }
             let spec = set
                 .iter()
                 .filter_map(|&i| reps.get(i).map(|e| specificity(&e.site)))
