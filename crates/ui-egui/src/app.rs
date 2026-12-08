@@ -3552,7 +3552,9 @@ impl App {
         let joined = crate::crispr_view::show_deletions(ui, &t, &self.session, &mut self.crispr);
         ui.separator();
         let based = crate::crispr_view::show_base_edit(ui, &t, &self.session, &mut self.crispr);
-        match action.or(edit).or(checked).or(joined).or(based) {
+        ui.separator();
+        let primed = crate::crispr_view::show_prime_edit(ui, &t, &self.session, &mut self.crispr);
+        match action.or(edit).or(checked).or(joined).or(based).or(primed) {
             Some(CrisprAction::Design(params)) => {
                 let answer = self
                     .session
@@ -3576,6 +3578,21 @@ impl App {
                     .execute("crispr_base_edit", params)
                     .map_err(|e| e.message);
                 self.crispr.set_base_edits(answer.clone());
+                if let Ok(v) = answer {
+                    self.state.status = v
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
+            Some(CrisprAction::PrimeEdit(params)) => {
+                // A product opens in a new tab, so the answer is kept on this panel before
+                // the tabs change.
+                let answer = self
+                    .session
+                    .execute("crispr_prime_edit", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_prime_edits(answer.clone());
                 if let Ok(v) = answer {
                     self.state.status = v
                         .get("description")

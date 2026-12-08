@@ -32,6 +32,8 @@ pub enum CrisprAction {
     Deletions(Value),
     /// Preview or make a base edit: `crispr_base_edit` params.
     BaseEdit(Value),
+    /// Preview or make a prime edit: `crispr_prime_edit` params.
+    PrimeEdit(Value),
 }
 
 /// One base a base editor would change, as shown.
@@ -63,6 +65,45 @@ pub struct BaseEdits {
     pub description: String,
     /// Set when the product was made rather than previewed.
     pub product: Option<String>,
+    pub notes: Vec<String>,
+}
+
+/// A second nicking guide, as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownNick {
+    pub spacer: String,
+    pub pam: String,
+    pub protospacer: Range,
+    pub nick: usize,
+    /// Downstream of the pegRNA's nick is positive, upstream negative.
+    pub offset: i64,
+    pub pe3b: bool,
+    pub score: f64,
+}
+
+/// What one prime edit would do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrimeEdit {
+    pub guide: String,
+    pub nick: usize,
+    pub kind: String,
+    pub replaced: String,
+    pub inserted: String,
+    pub nick_to_edit: usize,
+    pub flap: String,
+    pub spacer: String,
+    pub rtt: String,
+    pub pbs: String,
+    pub extension: String,
+    pub pbs_gc_percent: f64,
+    pub pbs_tm: Option<f64>,
+    pub edit: Range,
+    pub recut: usize,
+    pub nicking_guides: Vec<ShownNick>,
+    pub description: String,
+    /// Set when the product was made rather than previewed.
+    pub product: Option<String>,
+    pub warnings: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -237,6 +278,22 @@ pub struct CrisprState {
     pub editor: String,
     /// What the last base edit previewed or made.
     pub base_edits: Option<Result<BaseEdits, String>>,
+    /// The guide the prime edit is for, by name.
+    pub priming: Option<String>,
+    /// Where the prime edit starts, 1-based on the top strand.
+    pub pe_at: usize,
+    /// How many bases it replaces.
+    pub pe_replace: usize,
+    /// What it writes in.
+    pub pe_insert: String,
+    /// Length of the primer binding site.
+    pub pe_pbs: usize,
+    /// Unchanged bases the template carries beyond the edit.
+    pub pe_homology: usize,
+    /// Look for second-nick guides too.
+    pub pe_pe3: bool,
+    /// What the last prime edit previewed or made.
+    pub prime_edits: Option<Result<PrimeEdit, String>>,
 }
 
 impl Default for CrisprState {
@@ -270,6 +327,14 @@ impl Default for CrisprState {
             editing: None,
             editor: "BE3".to_string(),
             base_edits: None,
+            priming: None,
+            pe_at: 1,
+            pe_replace: 1,
+            pe_insert: String::new(),
+            pe_pbs: snappiesnap_engine::bio::crispr::prime::DEFAULT_PBS,
+            pe_homology: snappiesnap_engine::bio::crispr::prime::DEFAULT_HOMOLOGY,
+            pe_pe3: true,
+            prime_edits: None,
         }
     }
 }
@@ -457,6 +522,69 @@ impl CrisprState {
         }));
     }
 
+    /// The `crispr_prime_edit` params for the guide and edit chosen.
+    pub fn prime_edit_params(&self, preview: bool) -> Value {
+        json!({
+            "guide": self.priming.clone().unwrap_or_default(),
+            "at": self.pe_at.max(1),
+            "replace": self.pe_replace,
+            "insert": self.pe_insert.trim(),
+            "pbs": self.pe_pbs,
+            "homology": self.pe_homology,
+            "pe3": self.pe_pe3,
+            "preview": preview,
+        })
+    }
+
+    /// Keep what `crispr_prime_edit` answered.
+    pub fn set_prime_edits(&mut self, answer: Result<Value, String>) {
+        self.prime_edits = Some(answer.map(|v| {
+            let peg = v.get("peg");
+            let field = |k: &str| {
+                peg.and_then(|p| p.get(k))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            PrimeEdit {
+                guide: text_at(&v, "guide"),
+                nick: v.get("nick").and_then(Value::as_u64).unwrap_or(0) as usize,
+                kind: text_at(&v, "kind"),
+                replaced: text_at(&v, "replaced"),
+                inserted: text_at(&v, "inserted"),
+                nick_to_edit: v.get("nick_to_edit").and_then(Value::as_u64).unwrap_or(0) as usize,
+                flap: text_at(&v, "flap"),
+                spacer: field("spacer"),
+                rtt: field("rtt"),
+                pbs: field("pbs"),
+                extension: field("extension"),
+                pbs_gc_percent: peg
+                    .and_then(|p| p.get("pbs_gc_percent"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                pbs_tm: peg.and_then(|p| p.get("pbs_tm")).and_then(Value::as_f64),
+                edit: v
+                    .get("edit")
+                    .and_then(|r| serde_json::from_value(r.clone()).ok())
+                    .unwrap_or(Range::new(0, 0)),
+                recut: v.get("recut").and_then(Value::as_array).map_or(0, Vec::len),
+                description: text_at(&v, "description"),
+                product: v
+                    .get("product")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                warnings: strings(v.get("warnings")),
+                notes: strings(v.get("notes")),
+                nicking_guides: v
+                    .get("nicking_guides")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_nick).collect())
+                    .unwrap_or_default(),
+            }
+        }));
+    }
+
     /// The `crispr_guides` params, looking in `target` when there is one.
     pub fn params(&self, target: Option<Range>) -> Value {
         let avoid: Vec<String> = self
@@ -556,6 +684,18 @@ fn parse_pattern(v: &Value) -> Option<ShownPattern> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         product_length: v.get("product_length")?.as_u64()? as usize,
+    })
+}
+
+fn parse_nick(v: &Value) -> Option<ShownNick> {
+    Some(ShownNick {
+        spacer: v.get("spacer")?.as_str()?.to_string(),
+        pam: v.get("pam")?.as_str()?.to_string(),
+        protospacer: serde_json::from_value(v.get("protospacer")?.clone()).ok()?,
+        nick: v.get("nick")?.as_u64()? as usize,
+        offset: v.get("offset")?.as_i64()?,
+        pe3b: v.get("pe3b").and_then(Value::as_bool).unwrap_or(false),
+        score: v.get("score").and_then(Value::as_f64).unwrap_or(0.0),
     })
 }
 
@@ -975,6 +1115,228 @@ pub fn show_base_edit(
                 ui.label(RichText::new(format!("{name} opened in a new tab.")).small());
             }
             for n in &b.notes {
+                ui.label(RichText::new(n).small().color(t.text_muted));
+            }
+        }
+        None => {}
+    }
+    action
+}
+
+/// The prime-editing block: say what to write in, and the pegRNA comes back.
+///
+/// The pegRNA's three parts are shown apart and then joined, because a user orders the
+/// extension and has to splice it onto their own scaffold: SnappieSnap supplies no scaffold.
+pub fn show_prime_edit(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let kept = kept_guides(session);
+    ui.label(RichText::new("Write a new sequence in, without a break").strong());
+    if kept.is_empty() {
+        ui.label(
+            RichText::new(
+                "Keep a guide first: design one above and press Keep. A prime editor nicks one \
+                 strand through a guide and copies its pegRNA into the DNA, so the guide has to \
+                 nick before the place you want to change.",
+            )
+            .small()
+            .color(t.text_muted),
+        );
+        return None;
+    }
+    if !state.priming.as_ref().is_some_and(|c| kept.contains(c)) {
+        state.priming = kept.first().cloned();
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Guide");
+        egui::ComboBox::from_id_salt("crispr-priming")
+            .selected_text(state.priming.clone().unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for g in &kept {
+                    ui.selectable_value(&mut state.priming, Some(g.clone()), g);
+                }
+            });
+        ui.label("at");
+        ui.add(
+            egui::DragValue::new(&mut state.pe_at)
+                .range(1..=u32::MAX as usize)
+                .speed(1.0),
+        )
+        .on_hover_text("Where the change starts, counting the first base as 1");
+        ui.label("replace");
+        ui.add(egui::DragValue::new(&mut state.pe_replace).range(0..=200))
+            .on_hover_text("How many bases go; 0 writes without removing anything");
+        ui.label("with");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.pe_insert)
+                .hint_text("bases, or empty to delete")
+                .desired_width(150.0),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Primer binding site");
+        ui.add(egui::DragValue::new(&mut state.pe_pbs).range(
+            snappiesnap_engine::bio::crispr::prime::MIN_PBS
+                ..=snappiesnap_engine::bio::crispr::prime::MAX_PBS,
+        ))
+        .on_hover_text("About 13 is the usual starting point; vary it when the GC is unusual");
+        ui.label("homology beyond the edit");
+        ui.add(
+            egui::DragValue::new(&mut state.pe_homology)
+                .range(0..=snappiesnap_engine::bio::crispr::prime::MAX_HOMOLOGY),
+        )
+        .on_hover_text(
+            "Unchanged bases the template carries past the edit, so the new flap can anneal back",
+        );
+        ui.checkbox(&mut state.pe_pe3, "Second nick")
+            .on_hover_text("Also look for PE3 and PE3b nicking guides");
+        let ready =
+            state.priming.is_some() && (state.pe_replace > 0 || !state.pe_insert.trim().is_empty());
+        if ui
+            .add_enabled(ready, egui::Button::new("Design the pegRNA"))
+            .on_disabled_hover_text("Say what to write in, how many bases to remove, or both")
+            .clicked()
+        {
+            action = Some(CrisprAction::PrimeEdit(state.prime_edit_params(true)));
+        }
+        let can_make = matches!(&state.prime_edits, Some(Ok(_)));
+        if ui
+            .add_enabled(ready && can_make, egui::Button::new("Make it"))
+            .on_hover_text("The product opens as a new construct; this one is not changed")
+            .clicked()
+        {
+            action = Some(CrisprAction::PrimeEdit(state.prime_edit_params(false)));
+        }
+    });
+    match &state.prime_edits {
+        Some(Err(e)) => {
+            ui.label(RichText::new(e).color(t.error));
+        }
+        Some(Ok(p)) => {
+            ui.label(
+                RichText::new(format!(
+                    "{} with {}: the nick falls before base {}, {} base{} before the edit.",
+                    p.kind,
+                    p.guide,
+                    p.nick + 1,
+                    p.nick_to_edit,
+                    if p.nick_to_edit == 1 { "" } else { "s" }
+                ))
+                .small()
+                .color(t.text_muted),
+            );
+            egui::Grid::new("crispr-pegrna")
+                .num_columns(2)
+                .spacing(vec2(14.0, 4.0))
+                .show(ui, |ui| {
+                    let mut row = |ui: &mut Ui, label: &str, value: &str, hint: &str| {
+                        ui.label(RichText::new(label).small().color(t.text_muted));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(value).monospace().small())
+                                .on_hover_text(hint);
+                            if !value.is_empty()
+                                && ui.small_button("Copy").on_hover_text("Copy it").clicked()
+                            {
+                                action = Some(CrisprAction::Copy(value.to_string()));
+                            }
+                        });
+                        ui.end_row();
+                    };
+                    row(
+                        ui,
+                        "Spacer",
+                        &p.spacer,
+                        "The guide itself, 5' of the scaffold",
+                    );
+                    row(
+                        ui,
+                        "RT template",
+                        &p.rtt,
+                        "What the polymerase copies: the new flap's reverse complement",
+                    );
+                    row(
+                        ui,
+                        "Primer binding site",
+                        &p.pbs,
+                        "Pairs with the 3' end the nick frees",
+                    );
+                    row(
+                        ui,
+                        "3' extension",
+                        &p.extension,
+                        "Template then primer binding site: append this to your scaffold",
+                    );
+                    row(
+                        ui,
+                        "New flap",
+                        &p.flap,
+                        "What ends up in the DNA, read from the nick along the edited strand",
+                    );
+                });
+            let tm = match p.pbs_tm {
+                Some(x) => format!(", Tm {x:.0} °C"),
+                None => String::new(),
+            };
+            ui.label(
+                RichText::new(format!(
+                    "The primer binding site pairs with a stretch that is {:.0}% GC{tm}.",
+                    p.pbs_gc_percent
+                ))
+                .small()
+                .color(t.text_muted),
+            );
+            if !p.nicking_guides.is_empty() {
+                ui.add_space(t.spacing * 0.5);
+                ui.label(RichText::new("Second nick").small().strong());
+                egui::Grid::new("crispr-pe3")
+                    .striped(true)
+                    .num_columns(4)
+                    .spacing(vec2(14.0, 4.0))
+                    .show(ui, |ui| {
+                        for h in ["Spacer", "PAM", "Offset", "Kind"] {
+                            ui.label(RichText::new(h).small().color(t.text_muted));
+                        }
+                        ui.end_row();
+                        for g in &p.nicking_guides {
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new(&g.spacer).monospace().small())
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to select its protospacer")
+                                .clicked()
+                            {
+                                action = Some(CrisprAction::Select(g.protospacer));
+                            }
+                            ui.label(RichText::new(&g.pam).monospace().small());
+                            ui.label(
+                                RichText::new(format!("{:+} nt", g.offset))
+                                    .small()
+                                    .color(t.text_muted),
+                            )
+                            .on_hover_text(format!("It nicks before base {}", g.nick + 1));
+                            ui.label(RichText::new(if g.pe3b { "PE3b" } else { "PE3" }).small())
+                                .on_hover_text(if g.pe3b {
+                                    "Its spacer exists only once the edit is in, so it cannot \
+                                     nick before the edit is made"
+                                } else {
+                                    "An ordinary nicking guide on the unedited strand"
+                                });
+                            ui.end_row();
+                        }
+                    });
+            }
+            for w in &p.warnings {
+                ui.label(RichText::new(w).small().color(t.warning));
+            }
+            if let Some(name) = &p.product {
+                ui.label(RichText::new(format!("{name} opened in a new tab.")).small());
+            }
+            for n in &p.notes {
                 ui.label(RichText::new(n).small().color(t.text_muted));
             }
         }
@@ -1544,6 +1906,58 @@ mod tests {
     }
 
     #[test]
+    fn prime_edit_params_and_answers_follow_the_panel() {
+        let mut s = CrisprState {
+            priming: Some("grEGFP".into()),
+            pe_at: 60,
+            pe_replace: 1,
+            pe_insert: " T ".into(),
+            ..CrisprState::default()
+        };
+        let p = s.prime_edit_params(true);
+        assert_eq!(p["guide"], "grEGFP");
+        assert_eq!(p["at"], 60);
+        assert_eq!(p["insert"], "T", "the box is trimmed before it is sent");
+        assert_eq!(p["pbs"], 13);
+        assert_eq!(p["homology"], 13);
+        assert_eq!(p["preview"], true);
+        assert_eq!(s.prime_edit_params(false)["preview"], false);
+
+        s.set_prime_edits(Ok(json!({
+            "guide": "grEGFP", "nuclease": "SpCas9-H840A", "strand": "forward",
+            "nick": 27, "kind": "substitution", "replaced": "G", "inserted": "T",
+            "nick_to_edit": 4, "homology": 13, "flap": "CTGATGGCTAAGACAATT",
+            "edit": {"start": 31, "end": 32},
+            "peg": {
+                "spacer": "GTCAGTACCACGGTTACCTG", "rtt": "AATTGTCTTAGCCATCAG",
+                "pbs": "GTAACCGTGGTAC",
+                "extension": "AATTGTCTTAGCCATCAGGTAACCGTGGTAC",
+                "pbs_gc_percent": 53.8, "pbs_tm": 39.7
+            },
+            "recut": [], "warnings": ["mind the C"], "notes": ["a note"],
+            "nicking_guides": [
+                {"spacer": "AAGCGATTCACACTGCAACA", "pam": "TGG",
+                 "protospacer": {"start": 74, "end": 94}, "strand": "reverse",
+                 "nick": 77, "offset": 50, "pe3b": false, "score": 100.0},
+                {"broken": true}
+            ],
+            "product": {"name": "edited", "length": 120}
+        })));
+        let r = s.prime_edits.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(r.extension, "AATTGTCTTAGCCATCAGGTAACCGTGGTAC");
+        assert_eq!(r.extension, format!("{}{}", r.rtt, r.pbs));
+        assert_eq!(r.edit, Range::new(31, 32));
+        assert_eq!(r.product.as_deref(), Some("edited"));
+        assert_eq!(r.warnings, vec!["mind the C".to_string()]);
+        assert_eq!(r.nicking_guides.len(), 1, "the broken row is dropped");
+        assert_eq!(r.nicking_guides[0].offset, 50);
+        assert!(!r.nicking_guides[0].pe3b);
+        // An error is kept and shown, not swallowed.
+        s.set_prime_edits(Err("no".to_string()));
+        assert!(s.prime_edits.as_ref().unwrap().is_err());
+    }
+
+    #[test]
     fn params_follow_the_panel() {
         let mut s = CrisprState::default();
         let p = s.params(Some(Range::new(10, 90)));
@@ -1818,9 +2232,28 @@ mod tests {
             "{:?}",
             state.base_edits
         );
+        // And a prime edit: a one-base change a little past the guide's nick.
+        state.priming = state.checking.clone();
+        let nick = state.results.as_ref().unwrap().as_ref().unwrap()[0]
+            .cut
+            .0
+            .or(state.results.as_ref().unwrap().as_ref().unwrap()[0].cut.1)
+            .unwrap();
+        state.pe_at = nick + 5;
+        state.pe_replace = 1;
+        state.pe_insert = "T".to_string();
+        let answer = session
+            .execute("crispr_prime_edit", state.prime_edit_params(true))
+            .map_err(|e| e.message);
+        state.set_prime_edits(answer);
+        assert!(
+            matches!(&state.prime_edits, Some(Ok(p)) if !p.extension.is_empty()),
+            "{:?}",
+            state.prime_edits
+        );
         let image = crate::offscreen::render(
             1400,
-            1240,
+            1700,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {
@@ -1834,6 +2267,8 @@ mod tests {
                     show_deletions(ui, &t, &session, &mut state);
                     ui.separator();
                     show_base_edit(ui, &t, &session, &mut state);
+                    ui.separator();
+                    show_prime_edit(ui, &t, &session, &mut state);
                 });
             },
         )

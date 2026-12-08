@@ -17,6 +17,7 @@ pub mod guide;
 pub mod mmej;
 pub mod nuclease;
 pub mod offtarget;
+pub mod prime;
 
 pub use base_edit::Editor;
 pub use edit::{Break, CutReport, Guide, Outcome, Repair, cut, repair, still_a_target};
@@ -29,6 +30,7 @@ pub use nuclease::{
     Chemistry, CutGeometry, CutSite, NickedStrand, Nuclease, NucleaseError, Overhang, PamSide,
 };
 pub use offtarget::{OffTarget, SpaceSummary, Target};
+pub use prime::{Edit, NickGuide, PegRna};
 
 /// Why a CRISPR operation could not be carried out.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

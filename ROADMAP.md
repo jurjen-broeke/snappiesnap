@@ -1,6 +1,6 @@
 # SnappieSnap roadmap
 
-**Stage:** M7 done (DNA, protein and multiple alignment; chromatograms: .ab1/.scf reads, Trace tab, quality trimming); M6 cloning done (restriction, Gateway, Gibson/In-Fusion, Golden Gate, mutagenesis, TA/TOPO; history read, shown, recorded and written to .dna, checked in the reference app); M4 done except methylation (deferred by owner); M5 done · **Updated:** 2026-12-07
+**Stage:** M7 done (DNA, protein and multiple alignment; chromatograms: .ab1/.scf reads, Trace tab, quality trimming); M6 cloning done (restriction, Gateway, Gibson/In-Fusion, Golden Gate, mutagenesis, TA/TOPO; history read, shown, recorded and written to .dna, checked in the reference app); M4 done except methylation (deferred by owner); M5 done · **Updated:** 2026-12-08
 
 | Parity | Value | Source |
 |---|---|---|
@@ -22,11 +22,11 @@
 | M7 | Alignment, chromatograms | done: DNA and protein alignment, alignment to the construct, multiple alignment; chromatograms from .ab1 and .scf with a Trace tab, quality trimming and reads aligned to the construct. Later: traces under alignments, assembling several reads |
 | M8 | Web build, performance budgets, installers | in progress: web version runs in the browser with file open and download (docs/web.md, 0.15.0); packaging on GitHub Actions (docs/packaging.md): Linux .deb/.rpm, Windows .exe/.msi, the web archive and a universal macOS .dmg, published from a version tag (unsigned until certificates are set up) |
 | M9 | Parity long tail ([docs/gaps.md](docs/gaps.md)) | in progress: saving without construction history, map zoom and side-by-side maps, features table and editor, feature detection (own files and a built-in set from public records, near matches, FPbase proteins by translation) done |
-| M10 | CRISPR: guide design, editing simulation, off-targets | in progress: phase 1 done (nuclease table of 11 variants, guide design and scoring, naming, ordering oligos, CRISPR tab); phase 2 done (the break as fragments with their ends, paired nickases, rejoin/indel/excision/HDR repair, the re-cut check, the product as a new document with its history); phase 3 done (off-target search over open tabs or a FASTA/GenBank file, mismatch positions and seed, MIT/Hsu scoring and specificity). phase 4 in progress (the deletions microhomology predicts; base editing with bystanders and their protein consequences). Next: prime editing, then screening primers and a diagnostic digest for the junction. See `plan/crispr.md` |
+| M10 | CRISPR: guide design, editing simulation, off-targets | in progress: phase 1 done (nuclease table of 11 variants, guide design and scoring, naming, ordering oligos, CRISPR tab); phase 2 done (the break as fragments with their ends, paired nickases, rejoin/indel/excision/HDR repair, the re-cut check, the product as a new document with its history); phase 3 done (off-target search over open tabs or a FASTA/GenBank file, mismatch positions and seed, MIT/Hsu scoring and specificity). phase 4 in progress (the deletions microhomology predicts; base editing with bystanders and their protein consequences; prime editing, with the pegRNA worked out from the edit you ask for and PE3/PE3b second nicks). Next: screening primers and a diagnostic digest for the junction. See `plan/crispr.md` |
 
 ## Planned
 
 | Item | Notes |
 |---|---|
-| CRISPR phase 4 | Prime editing, screening primers and a diagnostic digest for the junction, and a persistent k-mer index for repeated searches against one genome. Design in `plan/crispr.md`. |
+| CRISPR phase 4 | Screening primers and a diagnostic digest for the junction, and a persistent k-mer index for repeated searches against one genome. Design in `plan/crispr.md`. |
 | More experiment designs | The Experiments menu holds Simulate Gel, Diagnostic Digest and Check Reads. Any workflow for one construct run across several files or constructs belongs here. |

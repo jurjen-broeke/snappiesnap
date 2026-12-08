@@ -19,6 +19,7 @@ use snappiesnap_bio::crispr::guide::{Options, OrderFormat, order, suggested_name
 use snappiesnap_bio::crispr::mmej;
 use snappiesnap_bio::crispr::nuclease::{self, Nuclease};
 use snappiesnap_bio::crispr::offtarget;
+use snappiesnap_bio::crispr::prime;
 use snappiesnap_bio::crispr::{
     Candidate, CrisprError, CutReport, FEATURE_KIND, Guide, Repair, candidates, cut, repair,
     still_a_target,
@@ -103,6 +104,16 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "preview": true}))
         .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "editor": "ABE7.10", "preview": true}))
         .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "editor": "BE3", "window_start": 1, "window_end": 20, "intended": 5, "name": "edited"})),
+        CommandSpec::session(
+            "crispr_prime_edit",
+            "Simulate Prime Edit",
+            "Write a short new sequence in at a nick, with no double-strand break and no donor. A prime editor is a Cas9 H840A nickase fused to a reverse transcriptase, guided by a pegRNA: the nick frees a 3' end, the pegRNA's primer binding site pairs with it, and the polymerase copies the pegRNA's template into the DNA. Say what you want — `at`, how many bases to `replace` and what to `insert` — and the pegRNA comes back: the primer binding site, the reverse transcriptase template, the 3' extension to append to your scaffold, and the new flap written out so the product can be read directly. Any small substitution, insertion, deletion or replacement is the same shape. `pbs` (default 13) and `homology` (default 13, the unchanged bases the template carries beyond the edit) are the two knobs worth turning; both are starting points from Anzalone et al. 2019, not optima. Unless `pe3` is false, second-nick guides come with it: PE3 guides on the other strand 40-90 bases downstream, and PE3b guides whose spacer exists only once the edit is in. The design is refused rather than fudged when the edit lies behind the nick, when the template would run off a linear molecule, or when it would be longer than one pegRNA carries. With `preview`, nothing is made; otherwise the product opens as a new construct with the edit in its construction history. This is the intended product, not an efficiency prediction: flap equilibration, mismatch repair, indel by-products and pegRNA structure are not modelled, and the constant scaffold is not supplied.",
+            crispr_prime_edit,
+        )
+        .menu("Experiments/Simulate Prime Edit…")
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "at": 60, "replace": 1, "insert": "T", "preview": true}))
+        .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "at": 60, "insert": "GATC", "preview": true}))
+        .example(json!({"guide": "grEGFP", "at": 60, "replace": 3, "insert": "", "pbs": 13, "homology": 16, "pe3": false, "name": "prime edited"})),
         CommandSpec::query(
             "crispr_mmej",
             "Predicted End-Joining Deletions",
@@ -1073,6 +1084,95 @@ fn base_editors(_s: &Session, p: FilterParams) -> Result<Value, CmdError> {
              here; for another, name the nearest and give `window`",
         ],
     }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PrimeEditParams {
+    /// The guide: a spacer sequence, or the name of a guide kept on the construct.
+    guide: String,
+    /// Which nuclease (default SpCas9-H840A, the nickase prime editors are built on).
+    nuclease: Option<String>,
+    /// Where the change starts, as a 1-based position on the top strand.
+    at: usize,
+    /// How many bases are replaced; 0 for a pure insertion.
+    #[serde(default)]
+    replace: usize,
+    /// What is written there, 5'->3' on the top strand; empty for a pure deletion.
+    #[serde(default)]
+    insert: String,
+    /// Length of the primer binding site (default 13).
+    pbs: Option<usize>,
+    /// Unchanged bases the template carries beyond the edit, so the new flap can anneal
+    /// (default 13).
+    homology: Option<usize>,
+    /// Also look for second-nick guides, PE3 and PE3b (default true).
+    pe3: Option<bool>,
+    /// Report the design without making the product.
+    #[serde(default)]
+    preview: bool,
+    /// What to call the product.
+    name: Option<String>,
+}
+
+fn crispr_prime_edit(s: &mut Session, p: PrimeEditParams) -> Result<Value, CmdError> {
+    let n = pick(Some(p.nuclease.as_deref().unwrap_or("SpCas9-H840A")))?;
+    let m = s.molecule()?.clone();
+    let resolved = resolve_guides(&m, n, std::slice::from_ref(&p.guide))?;
+    let (name, candidate) = resolved
+        .into_iter()
+        .next()
+        .ok_or_else(|| CmdError::invalid_params("name a guide"))?;
+    let at =
+        p.at.checked_sub(1)
+            .ok_or_else(|| CmdError::invalid_params("positions start at 1"))?;
+    let e = prime::Edit {
+        at,
+        replace: p.replace,
+        insert: p.insert,
+    };
+    let o = prime::Options {
+        pbs: p.pbs.unwrap_or(prime::DEFAULT_PBS),
+        homology: p.homology.unwrap_or(prime::DEFAULT_HOMOLOGY),
+        pe3: p.pe3.unwrap_or(true),
+        ..prime::Options::default()
+    };
+    let report = prime::design(&m, &candidate, &name, n, &e, &o).map_err(fail)?;
+    let mut value = serde_json::to_value(&report)
+        .map_err(|err| CmdError::new(ErrorCode::Internal, err.to_string()))?;
+    let description = prime::describe(&report);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "description".to_string(),
+            Value::String(description.clone()),
+        );
+    }
+    if p.preview {
+        return Ok(value);
+    }
+    let mut product = prime::apply(&m, &report).map_err(fail)?;
+    product.rename(
+        &p.name
+            .unwrap_or_else(|| format!("{} prime edited", m.name()))
+            .chars()
+            .take(200)
+            .collect::<String>(),
+    )?;
+    super::cloning::record(
+        &mut product,
+        "replace",
+        &format!("prime editing with {name}: {description}"),
+        vec![HistoryNode::input(&m)],
+        vec![super::cloning::summary(
+            "replace",
+            &[("val1", report.edit.start.to_string())],
+        )],
+    )?;
+    let opened = super::cloning::open_product(s, product, false)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("product".to_string(), opened);
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize, JsonSchema)]

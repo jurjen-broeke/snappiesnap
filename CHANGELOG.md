@@ -4,6 +4,16 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.52.0 (2026-12-08)
+
+### Added
+
+- **Prime editing: write a short new sequence in, with no break and no donor.** A prime editor is a Cas9 nickase fused to a reverse transcriptase, guided by a pegRNA. Say what you want — where, how many bases to replace, what to put there — and the pegRNA comes back: the primer binding site that pairs with the 3' end the nick frees, the reverse transcriptase template the polymerase copies, the 3' extension to append to your scaffold, and the new flap written out so the product can be read straight off. Any small substitution, insertion, deletion or replacement is the same shape. The product opens as a new construct with the edit in its construction history.
+- **The design is checked, not fudged.** An edit behind the nick is refused, naming the problem, because the polymerase writes only away from the nick. A template that would run off the end of a linear molecule is refused. The two design rules from the paper are reported as warnings: a primer binding site pairing with a stretch outside 40-60% GC, and a 3' extension whose first base is C. If the product still carries the spacer and its PAM, the panel says so, because the editor can come back and nick it again.
+- **Second-nick guides come with it.** PE3 guides on the unedited strand 40-90 bases downstream, and PE3b guides whose spacer exists only once the edit is in — found by searching the product and keeping only spacers the starting construct doesn't carry, so they cannot nick before the edit is made. Each one reports where it nicks and how far that is from the pegRNA's own nick.
+- **Either strand, either topology, one code path.** The geometry is worked out along the strand that is actually edited, so a guide on the bottom strand of a circular plasmid whose edit crosses the origin gives exactly the pegRNA a guide on the top strand of the same sequence would.
+- **What is not modelled is said, not left to be assumed.** Editing efficiency, flap equilibration, mismatch repair, indel by-products and pegRNA structure are not predicted; the product is the intended one. The PE3 40-90 window is quoted from the prime editing patent literature rather than from Anzalone et al. 2019 itself, and the note says so. As elsewhere, the constant scaffold is not supplied: use the one your vector or supplier specifies.
+
 ## 0.51.1 (2026-12-07)
 
 ### Fixed
