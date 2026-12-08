@@ -3641,7 +3641,10 @@ impl App {
             ui.separator();
         }
         let design = crate::primer_design::show(ui, &t, &self.session, &mut self.primer_design);
-        match pcr.or(design) {
+        ui.separator();
+        let screen =
+            crate::primer_design::show_screen(ui, &t, &self.session, &mut self.primer_design);
+        match pcr.or(design).or(screen) {
             Some(DesignAction::Design(params)) => {
                 let region = params
                     .get("range")
@@ -3652,6 +3655,17 @@ impl App {
                     .execute("design_primers", params)
                     .map_err(|e| e.message);
                 self.primer_design.set_results(region, answer);
+            }
+            Some(DesignAction::Screen(params)) => {
+                let region = params
+                    .get("range")
+                    .and_then(|r| serde_json::from_value(r.clone()).ok())
+                    .unwrap_or_default();
+                let answer = self
+                    .session
+                    .execute("screening_primers", params)
+                    .map_err(|e| e.message);
+                self.primer_design.set_screen(region, answer);
             }
             Some(DesignAction::Add(pair)) => {
                 for (name, residues) in pair {

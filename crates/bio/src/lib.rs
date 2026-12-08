@@ -20,6 +20,7 @@ pub mod msa;
 pub mod pcr;
 pub mod primers;
 pub mod reads;
+pub mod screen;
 pub mod search;
 pub mod structure;
 pub mod tm;

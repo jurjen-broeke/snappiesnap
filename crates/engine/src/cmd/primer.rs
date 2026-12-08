@@ -5,12 +5,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use snappiesnap_bio::design::{DesignOptions, design};
 use snappiesnap_bio::primers::{BindingRules, BindingSite, binding_sites, sites_with_prefs};
+use snappiesnap_bio::screen::{self, Counter, Role};
 use snappiesnap_bio::structure;
 use snappiesnap_bio::tm::{TmConditions, gc_fraction, tm};
 use snappiesnap_doc::{Alphabet, PrimerId, Range, Seq};
 
 use super::residue_bytes;
-use crate::{CmdError, CommandSpec, Session};
+use crate::{CmdError, CommandSpec, ErrorCode, Session};
 
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
@@ -64,6 +65,15 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .menu("Primers/Design Primers…")
         .example(json!({"range": {"start": 0, "end": 12}, "min_len": 5, "max_len": 6}))
         .example(json!({"range": {"start": 2, "end": 12}, "min_len": 5, "max_len": 6, "target_tm": 20, "search": 1, "count": 3})),
+        CommandSpec::query(
+            "screening_primers",
+            "Screening Primers",
+            "Design the PCR that tells an edited clone from an unedited one. `range` is the stretch that changed on the open construct — a knock-in cassette, a CRISPR indel, a prime edit, a ligation junction. Both primers sit outside it by `flank` bases (default 40), so the band covers the new sequence and can be sequenced across it. The pair is then run, in simulation and with the same code as the pcr command, against every other template that will be in the tube: `unedited` (the construct before the edit, by open document id) and `must_not_amplify` (the donor, the empty vector, anything that must give no band). The usual advice is to put one primer outside the homology arm; running the PCR on the donor **is** that check, so it is checked rather than assumed. A pair that amplifies the donor, gives more than one band, or gives a band the same size as the unedited construct is reported with the reason and sorted last. When the stretch that changed is too long for one band, each junction is screened on its own. Band sizes are product lengths, not what a gel will resolve; `resolve` (default 0.1) is the fraction by which two bands must differ to count as distinguishable, a rule of thumb. A single-base change never alters the band size, and the report says so rather than pretending a gel could see it.",
+            screening_primers,
+        )
+        .menu("Primers/Screening Primers…")
+        .example(json!({"range": {"start": 20, "end": 40}}))
+        .example(json!({"range": {"start": 20, "end": 40}, "unedited": 1, "must_not_amplify": [2], "flank": 20, "min_product": 100, "max_product": 600, "count": 3})),
         CommandSpec::query(
             "primer_checks",
             "Check Primer Structure",
@@ -342,6 +352,136 @@ fn design_primers(s: &Session, p: DesignParams) -> Result<Value, CmdError> {
         })
         .collect();
     Ok(json!({ "pairs": pairs }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScreenParams {
+    /// The stretch that changed, on the open construct.
+    range: Range,
+    /// The construct before the edit, as an open document's id: a clone that didn't take gives
+    /// its band.
+    unedited: Option<u64>,
+    /// Templates that must give no band at all — the donor, the empty vector — as open
+    /// document ids.
+    #[serde(default)]
+    must_not_amplify: Vec<u64>,
+    /// Bases either side of the change that no primer may touch (default 40).
+    flank: Option<usize>,
+    /// How far beyond that a primer may be placed (default 300).
+    search: Option<usize>,
+    /// Band size limits (defaults 200 and 1500).
+    min_product: Option<usize>,
+    max_product: Option<usize>,
+    /// Pairs per junction (default 5).
+    count: Option<usize>,
+    /// The fraction by which two bands must differ to be told apart (default 0.1).
+    resolve: Option<f64>,
+    /// Target Tm, °C (default 60).
+    target_tm: Option<f64>,
+    /// Primer length limits (defaults 18 and 30).
+    min_len: Option<usize>,
+    max_len: Option<usize>,
+    #[serde(default)]
+    conditions: Conditions,
+}
+
+/// The molecule of an open document, by tab id.
+fn template(s: &Session, id: u64) -> Result<snappiesnap_doc::Molecule, CmdError> {
+    let doc = s.document_by_id(id).ok_or_else(|| {
+        CmdError::new(ErrorCode::NotFound, format!("no open document {id}"))
+            .with_hint("`documents` lists the open documents and their ids")
+    })?;
+    Ok(doc.molecule.clone())
+}
+
+fn screening_primers(s: &Session, p: ScreenParams) -> Result<Value, CmdError> {
+    let d = screen::Options::default();
+    let design = DesignOptions {
+        target_tm: p.target_tm.unwrap_or(d.design.target_tm),
+        min_len: p.min_len.unwrap_or(d.design.min_len),
+        max_len: p.max_len.unwrap_or(d.design.max_len),
+        conditions: p.conditions.checked()?,
+        ..d.design
+    };
+    let o = screen::Options {
+        flank: p.flank.unwrap_or(d.flank),
+        search: p.search.unwrap_or(d.search),
+        min_product: p.min_product.unwrap_or(d.min_product),
+        max_product: p.max_product.unwrap_or(d.max_product),
+        count: p.count.unwrap_or(d.count),
+        resolve: p.resolve.unwrap_or(d.resolve),
+        design,
+    };
+    // Every template is fetched before the screen runs, so a bad id is an error and not a
+    // half-done answer.
+    let mut held = Vec::new();
+    if let Some(id) = p.unedited {
+        held.push((template(s, id)?, Role::Unedited));
+    }
+    for id in &p.must_not_amplify {
+        held.push((template(s, *id)?, Role::MustNotAmplify));
+    }
+    let counters: Vec<Counter> = held
+        .iter()
+        .map(|(m, role)| Counter {
+            name: m.name().to_string(),
+            molecule: m,
+            role: *role,
+        })
+        .collect();
+    let m = s.molecule()?;
+    let report = screen::screen(m, p.range, &counters, &o).map_err(|e| {
+        CmdError::new(ErrorCode::InvalidInput, e.to_string())
+            .with_hint("widen the band limits or the search, or narrow the stretch that changed")
+    })?;
+    // Primers are written the way every primer command writes them, so one reader handles all.
+    let junctions: Vec<Value> = report
+        .junctions
+        .iter()
+        .map(|j| {
+            let pairs: Vec<Value> = j
+                .pairs
+                .iter()
+                .map(|p| {
+                    json!({
+                        "forward": designed(&p.forward),
+                        "reverse": designed(&p.reverse),
+                        "product": p.product,
+                        "bands_here": p.bands_here,
+                        "margin": [p.margin.0, p.margin.1],
+                        "bands": p.bands,
+                        "distinguishes": p.distinguishes,
+                        "penalty": round1(Some(p.penalty)),
+                        "warnings": p.warnings,
+                    })
+                })
+                .collect();
+            json!({
+                "name": j.name,
+                "spans": j.spans,
+                "pairs": pairs,
+                "problem": j.problem,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "region": report.region,
+        "junctions": junctions,
+        "notes": report.notes,
+    }))
+}
+
+/// A designed primer as every primer command writes one.
+fn designed(d: &snappiesnap_bio::design::Designed) -> Value {
+    json!({
+        "residues": d.seq,
+        "range": d.range,
+        "length": d.seq.len(),
+        "tm": round1(Some(d.tm)),
+        "gc_percent": round1(Some(d.gc_percent)),
+        "warnings": d.warnings,
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]

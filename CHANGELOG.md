@@ -4,6 +4,16 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.53.0 (2026-12-08)
+
+### Added
+
+- **Screening primers: the PCR that tells an edited clone from an unedited one.** Select the stretch that changed — a knock-in cassette, a CRISPR indel, a prime edit, a ligation junction — and the new Screen clones block in the Primers tab designs a band across it, with both primers clear of the change by a margin you set, so the band covers the new sequence and can be sequenced over it.
+- **The band is checked, not assumed.** The pair is run, in simulation and with the same code as the PCR tool, against every other template that will be in the tube: the construct before the edit and the donor plasmid, each picked from an open tab. The table then reads like the gel you will run — this clone 666 bp, parent 466 bp, donor no band. The usual advice is to put one primer outside the homology arm; running the PCR on the donor **is** that check, so a pair that would amplify the donor is found rather than hoped against.
+- **A pair that proves nothing is said to prove nothing.** One that amplifies the donor, gives more than one band, or gives a band the same size as the unedited construct is reported with the reason and sorted below the pairs that work. A single-base change never alters the band size, and the report says so and asks for sequencing instead of pretending a gel could see it. With no other template given at all, the notes say the band was checked against nothing.
+- **Two junctions when one band won't do.** A cassette too long to sit inside one amplicon is screened at each end instead, which is how the two junctions of an insert are checked at the bench anyway.
+- **Also available headless** as the `screening_primers` command, for MCP and the control channel, with the templates given as open document ids.
+
 ## 0.52.0 (2026-12-08)
 
 ### Added
