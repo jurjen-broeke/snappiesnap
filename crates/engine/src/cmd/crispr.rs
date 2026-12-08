@@ -20,6 +20,7 @@ use snappiesnap_bio::crispr::mmej;
 use snappiesnap_bio::crispr::nuclease::{self, Nuclease};
 use snappiesnap_bio::crispr::offtarget;
 use snappiesnap_bio::crispr::prime;
+use snappiesnap_bio::crispr::rna_guide;
 use snappiesnap_bio::crispr::{
     Candidate, CrisprError, CutReport, FEATURE_KIND, Guide, Repair, candidates, cut, repair,
     still_a_target,
@@ -34,7 +35,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::query(
             "crispr_nucleases",
             "CRISPR Nucleases",
-            "The CRISPR nucleases available for guide design: PAM, which side of the protospacer it sits on, usable spacer lengths, cut geometry, guide chemistry and the published reference each comes from. Cut offsets are counted in bases from the PAM-proximal end of the protospacer, away from the PAM, so the same number means the same thing for a 3' PAM (Cas9) and a 5' one (Cas12a). `filter` keeps the names containing it.",
+            "The CRISPR nucleases available for guide design: PAM, which side of the protospacer it sits on, usable spacer lengths, cut geometry, guide chemistry and the published reference each comes from. Cut offsets are counted in bases from the PAM-proximal end of the protospacer, away from the PAM, so the same number means the same thing for a 3' PAM (Cas9) and a 5' one (Cas12a). The type VI rows (LwaCas13a, PspCas13b, RfxCas13d) cut RNA rather than DNA: `targets_rna` marks them, they have no PAM (`pam_required` is false and `pam_text` says so), no flanking-site preference is applied and no cut position is claimed; design their guides with crispr_rna_guides. `filter` keeps the names containing it.",
             nucleases,
         )
         .needs_document(false)
@@ -55,6 +56,17 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         // `feature` names a feature of the open document; the description says so, and
         // there is no feature every session state in the hostile-input suite shares.
         .example(json!({"count": 3, "u6": false})),
+        CommandSpec::query(
+            "crispr_rna_guides",
+            "Design RNA-Targeting Guides",
+            "Design guides for a type VI nuclease (Cas13), which cuts a transcript instead of editing DNA. There is no PAM to find, so every window of the spacer's length along the message is a candidate: each carries the crRNA spacer 5'->3' written as RNA, the stretch of message it pairs with, where that stretch lies in top-strand coordinates, the GC content, the free energy of the most stable fold of the spacer and of the target window (by RNA nearest-neighbour parameters, Xia 1998 and Mathews 2004), a score out of 100 with the rules it breaks in words, and the features it overlaps. `nuclease` names one of the type VI rows from crispr_nucleases (default RfxCas13d); a DNA nuclease is refused. `strand` says which strand of the document is the message (default the top one): nothing guesses it, because guessing wrong would design every guide backwards. `range` or `feature` narrows where to look. What is not modelled is stated beside the answer: no flanking-site preference, no accessibility of the whole message, no knockdown efficiency, no collateral activity, and no direct repeat sequence, so the spacer is reported alone.",
+            rna_guides,
+        )
+        .menu("Experiments/Design RNA-Targeting Guides\u{2026}")
+        .example(json!({}))
+        .example(json!({"nuclease": "RfxCas13d", "count": 5}))
+        .example(json!({"nuclease": "LwaCas13a", "strand": "reverse", "count": 3}))
+        .example(json!({"nuclease": "PspCas13b", "range": {"start": 0, "end": 80}})),
         CommandSpec::edit(
             "crispr_add_guide",
             "Add Guide RNA",
@@ -126,7 +138,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::query(
             "crispr_offtargets",
             "CRISPR Off-Targets",
-            "The other places a guide could cut, in a space you choose. SnappieSnap ships no genomes, so the search space is explicit: the active document by default, `documents` (open tabs by id), `all_open`, and `file` (a FASTA or GenBank file — a genome, a transcriptome or a vector set, every record searched under its own name). Each hit reports where it is, the protospacer and PAM as read on their own strand, how many positions differ from the spacer and which ones (counted both from the 5' end and out from the PAM), whether any falls in the 12-base PAM-proximal seed, and the features it would cut through. For a 20-base spacer on a nuclease whose PAM is 3' of the protospacer, each hit also carries its MIT/Hsu score (Hsu et al. 2013) and the guide gets an aggregate specificity; where those weights don't apply the score is left out rather than stretched to fit, and the mismatch count and positions, which need no dataset, carry the answer. CFD is not computed and bulges are not searched, and the report says so. `searched` names the space: a specificity against one plasmid is not a genome-wide claim.",
+            "The other places a guide could cut, in a space you choose. SnappieSnap ships no genomes, so the search space is explicit: the active document by default, `documents` (open tabs by id), `all_open`, and `file` (a FASTA or GenBank file — a genome, a transcriptome or a vector set, every record searched under its own name). Each hit reports where it is, the protospacer and PAM as read on their own strand, how many positions differ from the spacer and which ones (counted both from the 5' end and out from the PAM), whether any falls in the 12-base PAM-proximal seed, and the features it would cut through. For a 20-base spacer on a nuclease whose PAM is 3' of the protospacer, each hit also carries its MIT/Hsu score (Hsu et al. 2013) and the guide gets an aggregate specificity; where those weights don't apply the score is left out rather than stretched to fit, and the mismatch count and positions, which need no dataset, carry the answer. CFD is not computed, and the report says so. `bulges` also finds sites that need one base to loop out of the duplex — an extra base in the DNA (a DNA bulge) or one missing from it (an RNA bulge), after Lin et al. 2014 — with their own mismatch budget in `bulge_mismatches` (default 2); they are off by default, carry no MIT/Hsu score because its weights are for substitutions, and cannot be answered from an index. The report always says which way it ran, so a search without bulges never reads as one that found none. `searched` names the space: a specificity against one plasmid is not a genome-wide claim.",
             offtargets,
         )
         .needs_document(false)
@@ -201,6 +213,10 @@ fn one(n: &Nuclease) -> Value {
     json!({
         "name": n.name,
         "pam": n.pam,
+        // What a report should print: a type VI nuclease has no PAM, and its `N` means that.
+        "pam_text": n.pam_text(),
+        "pam_required": n.pam_required,
+        "targets_rna": n.targets_rna(),
         "pam_side": n.pam_side,
         "min_spacer": n.min_spacer,
         "max_spacer": n.max_spacer,
@@ -358,6 +374,60 @@ fn guides(s: &Session, p: GuideParams) -> Result<Value, CmdError> {
         "notes": report.notes,
         "guides": list,
     }))
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RnaGuideParams {
+    /// Which type VI nuclease (default RfxCas13d). A DNA nuclease is refused.
+    nuclease: Option<String>,
+    /// Where to look along the transcript, in top-strand coordinates.
+    range: Option<Range>,
+    /// Where to look, given as a feature's name instead of a range.
+    feature: Option<String>,
+    /// Spacer length; without it, the nuclease's usual length.
+    spacer_len: Option<usize>,
+    /// How many to return, best first (default 20).
+    count: Option<usize>,
+    /// Which strand of the document is the message: `forward` (the default) or `reverse`.
+    strand: Option<String>,
+}
+
+fn rna_guides(s: &Session, p: RnaGuideParams) -> Result<Value, CmdError> {
+    let n = pick(p.nuclease.as_deref().or(Some("RfxCas13d")))?;
+    // `range`/`feature` resolve the same way as for a DNA design.
+    let target = where_to_look(
+        s,
+        &GuideParams {
+            range: p.range,
+            feature: p.feature.clone(),
+            ..GuideParams::default()
+        },
+    )?;
+    let strand = match p.strand.as_deref() {
+        None | Some("forward") | Some("top") => Strand::Forward,
+        Some("reverse") | Some("bottom") => Strand::Reverse,
+        Some(other) => {
+            return Err(CmdError::invalid_params(format!(
+                "'{other}' isn't a strand: write forward or reverse"
+            )));
+        }
+    };
+    let m = s.molecule()?;
+    let o = rna_guide::Options {
+        target,
+        spacer_len: p.spacer_len,
+        strand,
+        count: p.count.unwrap_or(rna_guide::DEFAULT_COUNT),
+        ..rna_guide::Options::default()
+    };
+    let report = rna_guide::candidates(m, n, &o).map_err(fail)?;
+    let mut value = serde_json::to_value(&report)
+        .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("returned".to_string(), report.candidates.len().into());
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1262,6 +1332,14 @@ struct OffTargetParams {
     /// one is used when the search is of that file alone and the index is current. `true`
     /// requires one and fails if there is none; `false` always scans the file.
     index: Option<bool>,
+    /// Also find sites that need one base to loop out of the duplex: an extra base in the DNA
+    /// (a DNA bulge) or one missing from it (an RNA bulge), after Lin 2014. Off by default,
+    /// because the search costs more and the hit list grows. An index cannot search bulges, so
+    /// asking for them runs the direct scan.
+    #[serde(default)]
+    bulges: bool,
+    /// Mismatches allowed beside a bulge, which has its own budget (default 2).
+    bulge_mismatches: Option<usize>,
 }
 
 /// The molecules a request wants searched, each under the name the report will show.
@@ -1372,10 +1450,21 @@ fn offtargets(s: &Session, p: OffTargetParams) -> Result<Value, CmdError> {
     let params = offtarget::Params {
         max_mismatches: p.max_mismatches.unwrap_or(offtarget::DEFAULT_MISMATCHES),
         max_hits: p.max_hits.unwrap_or(offtarget::DEFAULT_HITS),
+        bulges: usize::from(p.bulges),
+        bulge_mismatches: p
+            .bulge_mismatches
+            .unwrap_or(offtarget::DEFAULT_BULGE_MISMATCHES),
     };
     // An index covers one file, so it is only the answer when that file is the whole space.
+    // It holds one fixed-length site per PAM, so it cannot answer a bulged search either.
     let only_file = p.documents.is_empty() && !p.all_open;
-    let wanted = p.index.unwrap_or(true);
+    let wanted = p.index.unwrap_or(true) && !p.bulges;
+    if p.index == Some(true) && p.bulges {
+        return Err(CmdError::invalid_params(
+            "an index cannot search bulges: it holds one fixed-length site per PAM. Leave \
+             `index` out, or ask for no bulges",
+        ));
+    }
     let mut why: Option<String> = None;
     let mut report = None;
     match (p.file.as_deref(), only_file, wanted) {

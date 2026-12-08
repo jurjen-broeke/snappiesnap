@@ -3554,13 +3554,29 @@ impl App {
         let based = crate::crispr_view::show_base_edit(ui, &t, &self.session, &mut self.crispr);
         ui.separator();
         let primed = crate::crispr_view::show_prime_edit(ui, &t, &self.session, &mut self.crispr);
-        match action.or(edit).or(checked).or(joined).or(based).or(primed) {
+        ui.separator();
+        let rna = crate::crispr_view::show_rna_guides(ui, &t, &self.session, &mut self.crispr);
+        match action
+            .or(edit)
+            .or(checked)
+            .or(joined)
+            .or(based)
+            .or(primed)
+            .or(rna)
+        {
             Some(CrisprAction::Design(params)) => {
                 let answer = self
                     .session
                     .execute("crispr_guides", params)
                     .map_err(|e| e.message);
                 self.crispr.set_results(answer);
+            }
+            Some(CrisprAction::RnaDesign(params)) => {
+                let answer = self
+                    .session
+                    .execute("crispr_rna_guides", params)
+                    .map_err(|e| e.message);
+                self.crispr.set_rna_guides(answer);
             }
             Some(CrisprAction::Select(range)) => {
                 self.run("select", json!({ "range": range }));

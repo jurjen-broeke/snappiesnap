@@ -18,8 +18,23 @@
 //! (default [`DEFAULT_MISMATCHES`]). Protospacers containing anything but A, C, G or T are
 //! skipped and counted: a run of `N` in an assembly would otherwise match everything.
 //!
-//! Bulges (a DNA or RNA loop-out, which some guides tolerate) are **not** searched. The report
-//! says so rather than letting their absence read as their absence in the lab.
+//! # Bulges
+//!
+//! Cas9 also cuts sites that differ from the guide by a single-base insertion or deletion
+//! rather than a substitution: Lin Y., Cradick T. J., Brown M. T. et al. (2014) "CRISPR/Cas9
+//! systems have off-target activity with insertions or deletions between target DNA and guide
+//! RNA sequences", Nucleic Acids Res. 42:7473-7485 confirmed 15 such sites among 114 candidates
+//! for 27 guides, each with one bulged base and one to three mismatches. Following that paper's
+//! naming, an extra base in the DNA is a **DNA bulge** and an extra base in the guide (a base
+//! missing from the DNA) is an **RNA bulge**.
+//!
+//! Bulges are searched only when [`Params::bulges`] asks for them, because the alignment is no
+//! longer one-to-one and the hit list grows: every PAM site gains a window one base longer and
+//! one base shorter than the spacer, each tried with the loop-out at every position, and the
+//! best alignment of each kind is kept. They carry their own mismatch budget
+//! ([`Params::bulge_mismatches`], default [`DEFAULT_BULGE_MISMATCHES`]) because a bulge plus
+//! four mismatches is noise. The report always says which way it was run, so a search without
+//! bulges never reads as a search that found none.
 //!
 //! # Scoring
 //!
@@ -70,6 +85,12 @@ pub const DEFAULT_MISMATCHES: usize = 4;
 pub const MAX_HITS: usize = 10_000;
 /// Hits returned when the caller doesn't say.
 pub const DEFAULT_HITS: usize = 200;
+/// Mismatches allowed alongside a bulge when the caller doesn't say. Lin 2014 confirmed
+/// bulged off-targets with one to three mismatches.
+pub const DEFAULT_BULGE_MISMATCHES: usize = 2;
+/// Most bulged bases a search may be asked to allow. One is what is published; a second has no
+/// evidence behind it and would swamp the list.
+pub const MAX_BULGES: usize = 1;
 /// The PAM-proximal seed region, in bases: mismatches here are the ones that matter.
 pub const SEED: usize = 12;
 /// Most bases searched in one call, over the whole space.
@@ -92,6 +113,12 @@ pub struct Params {
     pub max_mismatches: usize,
     /// Hits returned, best (fewest mismatches) first. Capped at [`MAX_HITS`].
     pub max_hits: usize,
+    /// Bulged bases allowed: 0 (the default) searches sites of the spacer's own length only,
+    /// 1 also searches one-base DNA and RNA bulges. Capped at [`MAX_BULGES`].
+    pub bulges: usize,
+    /// Mismatches allowed in a bulged alignment, which has its own budget. Capped at
+    /// [`MAX_MISMATCHES`].
+    pub bulge_mismatches: usize,
 }
 
 impl Default for Params {
@@ -99,8 +126,36 @@ impl Default for Params {
         Params {
             max_mismatches: DEFAULT_MISMATCHES,
             max_hits: DEFAULT_HITS,
+            bulges: 0,
+            bulge_mismatches: DEFAULT_BULGE_MISMATCHES,
         }
     }
+}
+
+/// Which side of a bulged alignment carries the extra base (Lin 2014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulgeKind {
+    /// An extra base in the DNA, which loops out of the duplex: the site is one base longer
+    /// than the spacer.
+    Dna,
+    /// An extra base in the guide, missing from the DNA: the site is one base shorter than the
+    /// spacer.
+    Rna,
+}
+
+/// A single looped-out base in a hit's alignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Bulge {
+    pub kind: BulgeKind,
+    /// Which base loops out, 1-based and read 5'→3' on its own strand: a position in the site
+    /// for a DNA bulge, a position in the spacer for an RNA bulge.
+    pub at: usize,
+    /// The same position counted out from the PAM: 1 is nearest it.
+    pub from_pam: usize,
+    /// The looped-out DNA base, for a DNA bulge. `None` for an RNA bulge, where the base that
+    /// loops out is the spacer's own and `at` names it.
+    pub base: Option<char>,
 }
 
 /// One molecule of the search space, under the name the report will show.
@@ -139,7 +194,11 @@ pub struct OffTarget {
     /// Whether any mismatch falls in the PAM-proximal seed ([`SEED`] bases). A hit with none
     /// is the kind that cuts.
     pub in_seed: bool,
-    /// The MIT/Hsu score of this site, 0-100, where available. See [`mit_hit_score`].
+    /// The base that loops out, when this hit was found by allowing a bulge. `None` for an
+    /// ordinary hit, where the site and the spacer are the same length.
+    pub bulge: Option<Bulge>,
+    /// The MIT/Hsu score of this site, 0-100, where available. See [`mit_hit_score`]. `None`
+    /// for a bulged hit: the published weights are for substitutions.
     pub score: Option<f64>,
     /// Features of the source molecule the protospacer overlaps.
     pub in_features: Vec<String>,
@@ -175,10 +234,14 @@ pub struct Report {
     pub specificity: Option<f64>,
     /// Hits, fewest mismatches first.
     pub hits: Vec<OffTarget>,
+    /// Bulged bases the search allowed: 0, or 1 when bulges were searched.
+    pub bulges: usize,
     /// How many were found before the list was cut to `max_hits`.
     pub found: usize,
-    /// How many hits had 0, 1, 2 ... mismatches, indexed by that count.
+    /// How many unbulged hits had 0, 1, 2 ... mismatches, indexed by that count.
     pub by_mismatches: Vec<usize>,
+    /// How many hits needed a bulge. 0 when bulges were not searched.
+    pub bulge_hits: usize,
     /// Exact matches found: usually 1, the intended site.
     pub exact: usize,
     pub space: SpaceSummary,
@@ -259,6 +322,17 @@ pub fn search(
     }
     let max_mismatches = p.max_mismatches.min(MAX_MISMATCHES);
     let max_hits = p.max_hits.clamp(1, MAX_HITS);
+    // A bulge needs a base to spare on either side of the spacer's own length.
+    let bulges = if spacer_len > 1 {
+        p.bulges.min(MAX_BULGES)
+    } else {
+        0
+    };
+    let limits = Limits {
+        max_mismatches,
+        bulges,
+        bulge_mismatches: p.bulge_mismatches.min(MAX_MISMATCHES),
+    };
     // The spacer as base sets, so an ambiguity code in the space is compared properly.
     let wanted: Vec<u8> = spacer.iter().map(|&b| bases(b)).collect();
 
@@ -266,6 +340,7 @@ pub fn search(
     let mut by_mismatches = vec![0usize; max_mismatches + 1];
     let mut sources = Vec::new();
     let mut skipped_ambiguous = 0usize;
+    let mut bulge_hits = 0usize;
     let mut bases_seen = 0usize;
     let mut space_truncated = false;
 
@@ -287,20 +362,25 @@ pub fn search(
             t,
             n,
             &wanted,
-            spacer_len,
-            max_mismatches,
-            &mut hits,
-            &mut by_mismatches,
-            &mut skipped_ambiguous,
+            limits,
+            &mut Tally {
+                hits: &mut hits,
+                by_mismatches: &mut by_mismatches,
+                bulge_hits: &mut bulge_hits,
+                skipped_ambiguous: &mut skipped_ambiguous,
+            },
         )?;
     }
 
     let found = hits.len();
     // Fewest mismatches first, then by position, so the order never depends on how the hits
     // happened to be collected.
+    // An unbulged hit comes before a bulged one with the same number of mismatches: it is the
+    // better match of the two.
     hits.sort_by(|a, b| {
         a.mismatches
             .cmp(&b.mismatches)
+            .then(a.bulge.is_some().cmp(&b.bulge.is_some()))
             .then(a.locus.source.cmp(&b.locus.source))
             .then(a.locus.range.start.cmp(&b.locus.range.start))
             .then(a.protospacer.cmp(&b.protospacer))
@@ -342,10 +422,20 @@ pub fn search(
          not shipped"
             .to_string(),
     );
-    notes.push(
-        "bulges are not searched: only sites of the same length as the spacer are compared"
-            .to_string(),
-    );
+    if bulges == 0 {
+        notes.push(
+            "bulges were not searched: only sites of the same length as the spacer were \
+             compared, so a site Cas9 reaches by looping a base out would not appear here"
+                .to_string(),
+        );
+    } else {
+        notes.push(format!(
+            "bulges were searched, one base, with up to {} mismatches beside it (Lin Y. et al. \
+             (2014) Nucleic Acids Res. 42:7473-7485): {bulge_hits} of the hits need one, and \
+             they carry no MIT/Hsu score because its weights are for substitutions",
+            limits.bulge_mismatches
+        ));
+    }
     if exact == 0 {
         notes.push(
             "no exact match in the space searched: the guide's own site is somewhere else"
@@ -382,8 +472,10 @@ pub fn search(
         max_mismatches,
         specificity,
         hits,
+        bulges,
         found,
         by_mismatches,
+        bulge_hits,
         exact,
         space: SpaceSummary {
             sources,
@@ -438,8 +530,16 @@ pub(super) fn walk_sites(
     } else {
         len.saturating_sub(pam_len).saturating_add(1)
     };
+    // A transcript has only one strand to bind: a type VI nuclease pairs its spacer with the
+    // molecule as written, and the other strand of the DNA it was transcribed from is not a
+    // target. Walking both strands would invent half the hits.
+    let strands: &[Strand] = if n.targets_rna() {
+        &[Strand::Forward]
+    } else {
+        &[Strand::Forward, Strand::Reverse]
+    };
     for start in 0..starts {
-        for strand in [Strand::Forward, Strand::Reverse] {
+        for &strand in strands {
             let pattern = if strand == Strand::Forward {
                 &forward_pam
             } else {
@@ -491,6 +591,46 @@ pub(super) fn walk_sites(
     }
 }
 
+/// Whether a site's protospacer lies before its PAM in top-strand coordinates. The PAM is 3'
+/// of the protospacer on its own strand, or 5' of it, and which way round that falls on the top
+/// strand depends on the strand as well.
+pub(super) fn proto_before_pam(strand: Strand, pam_side: PamSide) -> bool {
+    matches!(
+        (strand, pam_side),
+        (Strand::Forward, PamSide::ThreePrime) | (Strand::Reverse, PamSide::FivePrime)
+    )
+}
+
+/// The base at position `j` of a window of `width` bases starting at top-strand coordinate
+/// `start`, read 5'->3' on `strand`, as a base set; `None` where the sequence runs out or is
+/// not plain A/C/G/T.
+pub(super) fn window_base(
+    seq: &[u8],
+    len: usize,
+    circular: bool,
+    strand: Strand,
+    start: usize,
+    width: usize,
+    j: usize,
+) -> Option<u8> {
+    let idx = if strand == Strand::Forward {
+        start.checked_add(j)?
+    } else {
+        start.checked_add(width.checked_sub(1)?)?.checked_sub(j)?
+    };
+    let b = seq
+        .get(if circular { idx % len.max(1) } else { idx })
+        .copied()?;
+    if !is_acgt(b) {
+        return None;
+    }
+    Some(if strand == Strand::Forward {
+        bases(b)
+    } else {
+        complement(b)
+    })
+}
+
 /// The base of a protospacer at position `i` of the spacer, 5'->3' on its own strand, as a
 /// base set; `None` where the sequence runs out.
 pub(super) fn proto_base(
@@ -501,24 +641,7 @@ pub(super) fn proto_base(
     spacer_len: usize,
     i: usize,
 ) -> Option<u8> {
-    let idx = if site.strand == Strand::Forward {
-        site.start.checked_add(i)?
-    } else {
-        site.start
-            .checked_add(spacer_len.checked_sub(1)?)?
-            .checked_sub(i)?
-    };
-    let b = seq
-        .get(if circular { idx % len.max(1) } else { idx })
-        .copied()?;
-    if !is_acgt(b) {
-        return None;
-    }
-    Some(if site.strand == Strand::Forward {
-        bases(b)
-    } else {
-        complement(b)
-    })
+    window_base(seq, len, circular, site.strand, site.start, spacer_len, i)
 }
 
 /// Build the hit for a site that matched, with the numbers that depend on no dataset
@@ -534,6 +657,28 @@ pub(super) struct Found<'a> {
     /// Which positions differ, 1-based from the 5' end of the spacer.
     pub positions: Vec<usize>,
     pub in_features: Vec<String>,
+    /// The looped-out base, for a bulged alignment.
+    pub bulge: Option<Bulge>,
+}
+
+impl<'a> Found<'a> {
+    /// A hit with no bulge: the site and the spacer are the same length.
+    pub fn new(
+        source: &'a str,
+        protospacer: Vec<u8>,
+        pam: Vec<u8>,
+        positions: Vec<usize>,
+        in_features: Vec<String>,
+    ) -> Found<'a> {
+        Found {
+            source,
+            protospacer,
+            pam,
+            positions,
+            in_features,
+            bulge: None,
+        }
+    }
 }
 
 pub(super) fn assemble(site: &Site, n: &Nuclease, spacer_len: usize, f: Found<'_>) -> OffTarget {
@@ -543,6 +688,7 @@ pub(super) fn assemble(site: &Site, n: &Nuclease, spacer_len: usize, f: Found<'_
         pam: pam_text,
         positions,
         in_features,
+        bulge,
     } = f;
     // Counted out from the PAM: for a 3' PAM the last base of the spacer is nearest it, for a
     // 5' PAM the first is.
@@ -553,8 +699,14 @@ pub(super) fn assemble(site: &Site, n: &Nuclease, spacer_len: usize, f: Found<'_
             PamSide::FivePrime => p,
         })
         .collect();
-    let in_seed = from_pam.iter().any(|&d| d <= SEED);
-    let score = if n.pam_side == PamSide::ThreePrime && spacer_len == HSU_LEN {
+    // The seed is the PAM-proximal end of a Cas9 or Cas12a protospacer. A nuclease with no PAM
+    // has no such end, so it has no seed to report either.
+    let in_seed = n.pam_required
+        && (from_pam.iter().any(|&d| d <= SEED)
+            || bulge.as_ref().is_some_and(|b| b.from_pam <= SEED));
+    // The published weights are for substitutions in an ungapped alignment, so a bulged hit
+    // gets no score rather than a score the table cannot support.
+    let score = if bulge.is_none() && n.pam_side == PamSide::ThreePrime && spacer_len == HSU_LEN {
         mit_hit_score(&positions)
     } else {
         None
@@ -571,26 +723,252 @@ pub(super) fn assemble(site: &Site, n: &Nuclease, spacer_len: usize, f: Found<'_
         positions,
         from_pam,
         in_seed,
+        bulge,
         score,
         in_features,
         exact: false,
     }
 }
 
-/// Walk one molecule, adding every site within `max_mismatches` of the spacer.
+/// Step `delta` bases along the top strand from `start`, keeping a window of `width` bases
+/// inside a linear molecule and wrapping it on a circular one.
+fn shift(start: usize, delta: i64, width: usize, len: usize, circular: bool) -> Option<usize> {
+    let raw = i64::try_from(start).ok()?.checked_add(delta)?;
+    let len64 = i64::try_from(len).ok()?;
+    if circular {
+        if len == 0 {
+            return None;
+        }
+        usize::try_from(raw.rem_euclid(len64)).ok()
+    } else {
+        let end = raw.checked_add(i64::try_from(width).ok()?)?;
+        if raw < 0 || end > len64 {
+            return None;
+        }
+        usize::try_from(raw).ok()
+    }
+}
+
+/// The single base a 4-bit base set stands for, or `None` if it stands for more than one.
+fn base_of(set: u8) -> Option<char> {
+    (*b"ACGT")
+        .into_iter()
+        .find(|&b| bases(b) == set)
+        .map(|b| b as char)
+}
+
+/// One bulged alignment of a spacer against the DNA beside a PAM.
+struct Bulged {
+    /// The site in top-strand coordinates: one base longer than the spacer for a DNA bulge,
+    /// one shorter for an RNA bulge.
+    range: Range,
+    /// Which positions differ, 1-based from the 5' end of the spacer.
+    positions: Vec<usize>,
+    bulge: Bulge,
+}
+
+/// The best single-base bulged alignment of `wanted` against the DNA beside `site`, for one
+/// bulge kind, or `None` if none fits `budget` mismatches.
+///
+/// The window shares its PAM-proximal end with the protospacer and runs one base further (a DNA
+/// bulge) or one base shorter (an RNA bulge) away from the PAM, because the PAM is what anchors
+/// the alignment. Positions are worked out counted out from the PAM, so a 3' and a 5' PAM share
+/// one code path, and converted back at the end.
+///
+/// Where two bulge positions give the same number of mismatches — which happens in a
+/// homopolymer run, where they describe the same duplex — the one nearest the PAM is reported,
+/// so the answer never depends on the order the positions were tried in.
 #[allow(clippy::too_many_arguments)]
+fn best_bulge(
+    seq: &[u8],
+    len: usize,
+    circular: bool,
+    site: &Site,
+    n: &Nuclease,
+    wanted: &[u8],
+    kind: BulgeKind,
+    budget: usize,
+) -> Option<Bulged> {
+    let spacer_len = wanted.len();
+    let width = match kind {
+        BulgeKind::Dna => spacer_len.checked_add(1)?,
+        BulgeKind::Rna => spacer_len.checked_sub(1)?,
+    };
+    if width == 0 || width > len {
+        return None;
+    }
+    // Where the window starts in top-strand coordinates, keeping its PAM-proximal end fixed.
+    let start = if proto_before_pam(site.strand, n.pam_side) {
+        // The protospacer runs up to the PAM, so the high end is the fixed one.
+        let delta = i64::try_from(spacer_len).ok()? - i64::try_from(width).ok()?;
+        shift(site.start, delta, width, len, circular)?
+    } else {
+        shift(site.start, 0, width, len, circular)?
+    };
+    let range = span(start, width, len, circular)?;
+    let three_prime = n.pam_side == PamSide::ThreePrime;
+    // The window and the spacer, both indexed from the PAM-proximal end outwards.
+    let at_window = |k: usize| -> Option<u8> {
+        let j = if three_prime { width - 1 - k } else { k };
+        window_base(seq, len, circular, site.strand, start, width, j)
+    };
+    let mut d: Vec<u8> = Vec::with_capacity(width);
+    for k in 0..width {
+        d.push(at_window(k)?);
+    }
+    let s: Vec<u8> = (0..spacer_len)
+        .map(|k| {
+            let i = if three_prime { spacer_len - 1 - k } else { k };
+            wanted.get(i).copied().unwrap_or(0)
+        })
+        .collect();
+    let differs = |a: u8, b: u8| a & b == 0;
+    // A base of the spacer paired with a base of the window, both in these coordinates.
+    let pair = |k: usize, w: usize| -> bool {
+        match (s.get(k), d.get(w)) {
+            (Some(&a), Some(&b)) => differs(a, b),
+            // The window is as long as the alignment needs, so this cannot happen; counting a
+            // missing base as a mismatch keeps the function total either way.
+            _ => true,
+        }
+    };
+    // `bulge_at` is the index, counted out from the PAM, of the base that loops out: a window
+    // base for a DNA bulge, a spacer base for an RNA bulge. Either way the alignment runs
+    // straight up to it and is shifted by one after it.
+    let positions_of = |b: usize| -> Vec<usize> {
+        let mut out = Vec::new();
+        for k in 0..spacer_len {
+            let mismatch = match kind {
+                BulgeKind::Dna => {
+                    if k < b {
+                        pair(k, k)
+                    } else {
+                        pair(k, k + 1)
+                    }
+                }
+                BulgeKind::Rna => {
+                    if k < b {
+                        pair(k, k)
+                    } else if k == b {
+                        continue;
+                    } else {
+                        pair(k, k - 1)
+                    }
+                }
+            };
+            if mismatch {
+                out.push(k);
+            }
+        }
+        out
+    };
+    // Prefix and suffix counts, so every bulge position costs O(1) after an O(spacer) pass.
+    let mut prefix: Vec<usize> = Vec::with_capacity(spacer_len + 1);
+    prefix.push(0);
+    for k in 0..spacer_len {
+        let add = usize::from(k < width && pair(k, k));
+        prefix.push(prefix.last().copied().unwrap_or(0) + add);
+    }
+    let last = match kind {
+        BulgeKind::Dna => spacer_len,
+        BulgeKind::Rna => spacer_len.checked_sub(1)?,
+    };
+    let mut suffix = vec![0usize; last + 2];
+    for k in (0..=last).rev() {
+        let shifted = match kind {
+            // Only spacer bases from `k` to the far end are shifted by the bulge; past the
+            // spacer's own end there is nothing to pair.
+            BulgeKind::Dna if k >= spacer_len => 0,
+            BulgeKind::Dna => usize::from(pair(k, k + 1)),
+            BulgeKind::Rna => {
+                if k + 1 > last {
+                    0
+                } else {
+                    usize::from(pair(k + 1, k))
+                }
+            }
+        };
+        let total = suffix.get(k + 1).copied().unwrap_or(0) + shifted;
+        if let Some(slot) = suffix.get_mut(k) {
+            *slot = total;
+        }
+    }
+    // A bulged base has to have pairs on both sides of it, or it is not looping out of
+    // anything: an unpaired base at either end of the duplex is a dangling end, and the
+    // alignment it describes is the unbulged one with a base hanging off it. Without this, the
+    // guide's own site would be reported three times over.
+    let (lo, hi) = match kind {
+        BulgeKind::Dna => (1, spacer_len.checked_sub(1)?),
+        BulgeKind::Rna => (1, spacer_len.checked_sub(2)?),
+    };
+    if lo > hi || hi > last {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for b in lo..=hi {
+        let total = prefix.get(b).copied().unwrap_or(0) + suffix.get(b).copied().unwrap_or(0);
+        if total <= budget && best.is_none_or(|(t, _)| total < t) {
+            best = Some((total, b));
+        }
+    }
+    let (_, b) = best?;
+    let primed = positions_of(b);
+    if primed.len() > budget {
+        return None;
+    }
+    // Back to 1-based positions from the 5' end of the spacer, ascending, as every other hit
+    // reports them: for a 3' PAM, counting out from the PAM runs the other way.
+    let mut positions: Vec<usize> = primed
+        .iter()
+        .map(|&k| if three_prime { spacer_len - k } else { k + 1 })
+        .collect();
+    positions.sort_unstable();
+    let (at, base) = match kind {
+        BulgeKind::Dna => {
+            let j = if three_prime { width - 1 - b } else { b };
+            (j + 1, d.get(b).copied().and_then(base_of))
+        }
+        BulgeKind::Rna => (if three_prime { spacer_len - b } else { b + 1 }, None),
+    };
+    Some(Bulged {
+        range,
+        positions,
+        bulge: Bulge {
+            kind,
+            at,
+            from_pam: b + 1,
+            base,
+        },
+    })
+}
+
+/// Limits one scan runs under.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    max_mismatches: usize,
+    bulges: usize,
+    bulge_mismatches: usize,
+}
+
+/// What a scan accumulates, so the counts and the hit list stay together.
+struct Tally<'a> {
+    hits: &'a mut Vec<OffTarget>,
+    by_mismatches: &'a mut [usize],
+    bulge_hits: &'a mut usize,
+    skipped_ambiguous: &'a mut usize,
+}
+
+/// Walk one molecule, adding every site within the limits of the spacer.
 fn scan(
     t: &Target<'_>,
     n: &Nuclease,
     wanted: &[u8],
-    spacer_len: usize,
-    max_mismatches: usize,
-    hits: &mut Vec<OffTarget>,
-    by_mismatches: &mut [usize],
-    skipped_ambiguous: &mut usize,
+    l: Limits,
+    acc: &mut Tally<'_>,
 ) -> Result<(), CrisprError> {
     let m = t.molecule;
     let len = m.len();
+    let spacer_len = wanted.len();
     let circular = m.topology() == Topology::Circular;
     let seq = m.seq().as_bytes();
     let mut failed: Option<CrisprError> = None;
@@ -606,21 +984,16 @@ fn scan(
             };
             if wanted.get(i).is_some_and(|&w| w & got == 0) {
                 positions.push(i + 1);
-                if positions.len() > max_mismatches {
+                if positions.len() > l.max_mismatches {
                     break;
                 }
             }
         }
         if ambiguous {
-            *skipped_ambiguous += 1;
+            *acc.skipped_ambiguous += 1;
             return true;
         }
-        if positions.len() > max_mismatches {
-            return true;
-        }
-        if hits.len() >= MAX_HITS {
-            return false;
-        }
+        // The text of a range, read 5'->3' on the site's own strand.
         let read = |r: Range| -> Result<Vec<u8>, CrisprError> {
             let bytes = m.seq().slice(r, m.topology())?;
             // Only Forward and Reverse are ever walked; anything else reads as written.
@@ -629,34 +1002,87 @@ fn scan(
                 _ => bytes,
             })
         };
-        let (proto_text, pam_text) = match (read(site.range), read(site.pam_range)) {
-            (Ok(a), Ok(b)) => (a, b),
-            (Err(e), _) | (_, Err(e)) => {
+        let pam_text = match read(site.pam_range) {
+            Ok(b) => b,
+            Err(e) => {
                 failed = Some(e);
                 return false;
             }
         };
-        let mismatches = positions.len();
-        if let Some(c) = by_mismatches.get_mut(mismatches) {
-            *c += 1;
+        let features = |r: Range| -> Vec<String> {
+            overlapping(m, r).into_iter().map(str::to_string).collect()
+        };
+        if positions.len() <= l.max_mismatches {
+            if acc.hits.len() >= MAX_HITS {
+                return false;
+            }
+            let proto_text = match read(site.range) {
+                Ok(b) => b,
+                Err(e) => {
+                    failed = Some(e);
+                    return false;
+                }
+            };
+            let mismatches = positions.len();
+            if let Some(c) = acc.by_mismatches.get_mut(mismatches) {
+                *c += 1;
+            }
+            let mut hit = assemble(
+                &site,
+                n,
+                spacer_len,
+                Found::new(
+                    t.name,
+                    proto_text,
+                    pam_text.clone(),
+                    positions,
+                    features(site.range),
+                ),
+            );
+            hit.exact = mismatches == 0;
+            acc.hits.push(hit);
         }
-        let mut hit = assemble(
-            &site,
-            n,
-            spacer_len,
-            Found {
-                source: t.name,
-                protospacer: proto_text,
-                pam: pam_text,
-                positions,
-                in_features: overlapping(m, site.range)
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-            },
-        );
-        hit.exact = mismatches == 0;
-        hits.push(hit);
+        // The same site, aligned with one base looped out of either strand. A site that
+        // matched above is still tried: a bulged alignment of it is a different duplex, and
+        // which one the enzyme makes is not ours to decide.
+        if l.bulges > 0 {
+            for kind in [BulgeKind::Dna, BulgeKind::Rna] {
+                let Some(b) = best_bulge(
+                    seq,
+                    len,
+                    circular,
+                    &site,
+                    n,
+                    wanted,
+                    kind,
+                    l.bulge_mismatches,
+                ) else {
+                    continue;
+                };
+                if acc.hits.len() >= MAX_HITS {
+                    return false;
+                }
+                let text = match read(b.range) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        failed = Some(e);
+                        return false;
+                    }
+                };
+                let mut found = Found::new(
+                    t.name,
+                    text,
+                    pam_text.clone(),
+                    b.positions,
+                    features(b.range),
+                );
+                found.bulge = Some(b.bulge);
+                let mut hit = assemble(&site, n, spacer_len, found);
+                hit.locus.range = b.range;
+                *acc.bulge_hits += 1;
+                acc.hits.push(hit);
+            }
+        }
         true
     });
     match failed {
@@ -726,6 +1152,226 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// As [`report`], with one-base bulges searched.
+    fn bulged(m: &Molecule, spacer: &str, mismatches: usize, bulge_mismatches: usize) -> Report {
+        search(
+            "g",
+            spacer,
+            lookup("SpCas9").unwrap(),
+            &[Target {
+                name: m.name(),
+                molecule: m,
+            }],
+            &Params {
+                max_mismatches: mismatches,
+                bulges: 1,
+                bulge_mismatches,
+                ..Params::default()
+            },
+        )
+        .unwrap()
+    }
+
+    // --- bulges (Lin 2014) ---------------------------------------------------------------
+
+    /// A site built by hand with one base more than the spacer: the spacer pairs with it
+    /// perfectly once that base loops out, so a bulge-less search finds nothing and a bulged
+    /// one finds exactly this site.
+    #[test]
+    fn a_dna_bulge_is_found_and_a_plain_scan_misses_it() {
+        let spacer = "GCATCAGTACGTGCATTCAG";
+        // The same spacer with one extra C after its first six bases, so the DNA stretch
+        // beside the PAM is 21 bases long and the spacer pairs with it only if that C loops
+        // out.
+        let site = "GCATCACGTACGTGCATTCAG";
+        assert_eq!(site.len(), spacer.len() + 1);
+        let m = mol(
+            "c",
+            &format!("{}{site}TGG{}", fill(60, 3), fill(60, 4)),
+            Topology::Linear,
+        );
+        // Without bulges there is no hit at all: 21 bases beside the PAM means the 20 nearest
+        // it differ from the spacer by a one-base frameshift, far more than 4 substitutions.
+        let plain = report(&m, spacer, 4);
+        assert_eq!(plain.exact, 0, "{:?}", plain.hits);
+        assert_eq!(plain.bulges, 0);
+        assert_eq!(plain.bulge_hits, 0);
+        // With a bulge allowed and no mismatch budget beside it, the site appears.
+        let r = bulged(&m, spacer, 4, 0);
+        let hit = r
+            .hits
+            .iter()
+            .find(|h| h.bulge.as_ref().is_some_and(|b| b.kind == BulgeKind::Dna))
+            .expect("the bulged site");
+        assert_eq!(hit.mismatches, 0);
+        assert_eq!(hit.protospacer, site);
+        let b = hit.bulge.clone().expect("a bulge");
+        // The looped-out base is the C, the 7th base of the 21-base site read 5'->3', which
+        // is 15 bases out from the PAM.
+        assert_eq!((b.at, b.from_pam, b.base), (7, 15, Some('C')));
+        // A bulged hit gets no MIT/Hsu score, because its weights are for substitutions.
+        assert_eq!(hit.score, None);
+        // Nothing else in the molecule is a bulged match, and the guide's own site is not
+        // reported as one: an unpaired base at the end of a duplex is a dangling end.
+        assert_eq!(r.bulge_hits, 1);
+        assert_eq!(r.bulges, 1);
+        assert!(
+            r.notes.iter().any(|n| n.contains("bulges were searched")),
+            "{:?}",
+            r.notes
+        );
+    }
+
+    /// The other way round: the DNA is one base shorter than the spacer, so a base of the
+    /// guide loops out.
+    #[test]
+    fn an_rna_bulge_is_found() {
+        let spacer = "GCATCAGTACGTGCATTCAG";
+        // The spacer without its 8th base (the T of ...AGT...), so 19 bases beside the PAM.
+        let site = "GCATCAGACGTGCATTCAG";
+        assert_eq!(site.len(), spacer.len() - 1);
+        let m = mol(
+            "c",
+            &format!("{}{site}TGG{}", fill(60, 5), fill(60, 6)),
+            Topology::Linear,
+        );
+        let r = bulged(&m, spacer, 4, 0);
+        let hit = r
+            .hits
+            .iter()
+            .find(|h| h.bulge.as_ref().is_some_and(|b| b.kind == BulgeKind::Rna))
+            .expect("the bulged site");
+        assert_eq!(hit.mismatches, 0);
+        assert_eq!(hit.protospacer, site);
+        let b = hit.bulge.clone().expect("a bulge");
+        // The spacer base that loops out is its 8th, which is 13 out from the PAM; an RNA
+        // bulge names a base of the spacer, so no DNA base is reported.
+        assert_eq!((b.at, b.from_pam, b.base), (8, 13, None));
+    }
+
+    /// Mismatches beside a bulge are counted and budgeted separately, as Lin 2014's confirmed
+    /// sites each had one bulge and one to three mismatches.
+    #[test]
+    fn a_bulge_with_mismatches_obeys_its_own_budget() {
+        let spacer = "GCATCAGTACGTGCATTCAG";
+        // The DNA-bulge site above, with its first two bases changed.
+        let site = "TTATCACGTACGTGCATTCAG";
+        let m = mol(
+            "c",
+            &format!("{}{site}TGG{}", fill(60, 7), fill(60, 8)),
+            Topology::Linear,
+        );
+        let find = |budget| -> Option<OffTarget> {
+            bulged(&m, spacer, 4, budget)
+                .hits
+                .into_iter()
+                .find(|h| h.bulge.is_some())
+        };
+        assert!(find(0).is_none(), "two mismatches is over a budget of 0");
+        assert!(find(1).is_none());
+        let hit = find(2).expect("found within a budget of 2");
+        assert_eq!(hit.mismatches, 2);
+        // Counted from the 5' end of the spacer, as every other hit's are.
+        assert_eq!(hit.positions, vec![1, 2]);
+        assert_eq!(hit.from_pam, vec![20, 19]);
+        assert!(!hit.in_seed, "both mismatches are PAM-distal");
+    }
+
+    /// A bulge in a homopolymer run can be placed in several positions that all describe the
+    /// same duplex. The one nearest the PAM is reported, so the answer is the same every run.
+    #[test]
+    fn a_bulge_in_a_run_is_reported_in_one_place() {
+        let spacer = "GCATCAGTAAAAGCATTCAG";
+        // One more A in the run: the bulge could be any of the five.
+        let site = "GCATCAGTAAAAAGCATTCAG";
+        let m = mol(
+            "c",
+            &format!("{}{site}TGG{}", fill(60, 9), fill(60, 10)),
+            Topology::Linear,
+        );
+        let runs: Vec<Option<Bulge>> = (0..3)
+            .map(|_| {
+                bulged(&m, spacer, 4, 0)
+                    .hits
+                    .into_iter()
+                    .find(|h| h.bulge.is_some())
+                    .and_then(|h| h.bulge)
+            })
+            .collect();
+        let first = runs.first().cloned().flatten().expect("a bulged hit");
+        assert!(runs.iter().all(|b| b.as_ref() == Some(&first)), "{runs:?}");
+        // The run ends 9 bases out from the PAM, and that is the position reported.
+        assert_eq!(first.from_pam, 9);
+    }
+
+    /// The origin of a circular molecule is the usual trap: a bulged window is one base wider
+    /// than the protospacer, so it can wrap where the protospacer does not.
+    #[test]
+    fn a_bulged_site_may_wrap_the_origin() {
+        let spacer = "GCATCAGTACGTGCATTCAG";
+        let site = "GCATCACGTACGTGCATTCAG";
+        // Put the site's start right at the end of the sequence, so the window's extra base
+        // and the site itself straddle the origin.
+        let filler = fill(60, 11);
+        let seq = format!("{}TGG{}{}", &site[6..], filler, &site[..6]);
+        let m = mol("p", &seq, Topology::Circular);
+        let r = bulged(&m, spacer, 4, 0);
+        let hit = r
+            .hits
+            .iter()
+            .find(|h| h.bulge.is_some() && h.mismatches == 0)
+            .expect("the wrapped bulged site");
+        assert_eq!(hit.protospacer, site);
+        assert!(hit.locus.range.start > hit.locus.range.end);
+    }
+
+    /// The guide's own site pairs perfectly with no base left over, so it must not also be
+    /// reported as a bulged hit: the alignment that "finds" one there is the same duplex with a
+    /// base dangling off its end.
+    #[test]
+    fn an_exact_site_is_not_also_a_bulged_site() {
+        let spacer = "GCATCAGTACGTGCATTCAG";
+        let m = mol(
+            "c",
+            &format!("{}{spacer}TGG{}", fill(60, 21), fill(60, 22)),
+            Topology::Linear,
+        );
+        let r = bulged(&m, spacer, 0, 0);
+        assert_eq!(r.exact, 1);
+        assert_eq!(r.bulge_hits, 0, "{:?}", r.hits);
+        assert_eq!(r.hits.len(), 1);
+    }
+
+    #[test]
+    fn bulged_searches_do_not_panic_on_hostile_input() {
+        for (len, topology) in [
+            (0, Topology::Linear),
+            (1, Topology::Circular),
+            (20, Topology::Circular),
+            (23, Topology::Circular),
+            (24, Topology::Linear),
+        ] {
+            let m = mol("x", &fill(len, 13), topology);
+            for budget in [0, 6, usize::MAX] {
+                let _ = search(
+                    "g",
+                    "GCATCAGTACGTGCATTCAG",
+                    lookup("SpCas9").unwrap(),
+                    &[Target {
+                        name: m.name(),
+                        molecule: &m,
+                    }],
+                    &Params {
+                        max_mismatches: 4,
+                        max_hits: 50,
+                        bulges: usize::MAX,
+                        bulge_mismatches: budget,
+                    },
+                );
+            }
+        }
     }
 
     // --- the score itself, worked out by hand from Hsu 2013 -----------------------------
@@ -987,7 +1633,7 @@ mod tests {
         assert!(
             r.notes
                 .iter()
-                .any(|n| n.contains("bulges are not searched"))
+                .any(|n| n.contains("bulges were not searched"))
         );
         assert!(r.notes.iter().any(|n| n.contains("no exact match")));
     }
@@ -1023,6 +1669,7 @@ mod tests {
             &Params {
                 max_mismatches: 4,
                 max_hits: 5,
+                ..Params::default()
             },
         )
         .unwrap();
@@ -1093,6 +1740,7 @@ mod tests {
                         &Params {
                             max_mismatches: mm,
                             max_hits: 0,
+                            ..Params::default()
                         },
                     );
                 }

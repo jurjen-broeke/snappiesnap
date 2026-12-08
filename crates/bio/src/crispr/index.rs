@@ -569,13 +569,14 @@ impl GuideIndex {
                 &walked,
                 n,
                 self.spacer_len,
-                Found {
-                    source: &source.name,
-                    protospacer: unpack(site.packed, self.spacer_len),
-                    pam: unpack(u64::from(site.pam), self.pam.len()),
+                Found::new(
+                    &source.name,
+                    unpack(site.packed, self.spacer_len),
+                    unpack(u64::from(site.pam), self.pam.len()),
                     positions,
-                    in_features: Vec::new(),
-                },
+                    // An index keeps positions, not features.
+                    Vec::new(),
+                ),
             );
             hit.exact = mismatches == 0;
             hits.push(hit);
@@ -655,7 +656,9 @@ impl GuideIndex {
                 .to_string(),
         );
         notes.push(
-            "bulges are not searched: only sites of the same length as the spacer are compared"
+            "an index search does not look for bulges: it holds one fixed-length site per PAM, \
+             so a bulged alignment has no base to spare. Ask for bulges and the direct scan \
+             runs instead"
                 .to_string(),
         );
         if exact == 0 {
@@ -696,8 +699,12 @@ impl GuideIndex {
             max_mismatches,
             specificity,
             hits,
+            // An index holds one site per PAM occurrence, so there is no base to spare for a
+            // bulged alignment: a search that wants bulges runs the direct scan instead.
+            bulges: 0,
             found,
             by_mismatches,
+            bulge_hits: 0,
             exact,
             space: SpaceSummary {
                 sources: self.sources.iter().map(|s| s.name.clone()).collect(),
@@ -1046,6 +1053,7 @@ mod tests {
                 let p = Params {
                     max_mismatches,
                     max_hits: 500,
+                    ..Params::default()
                 };
                 let scanned = offtarget::search("g", &spacer, &n, &space, &p).expect("scan");
                 let indexed = index.search("g", &spacer, &n, &p).expect("index");
@@ -1089,6 +1097,7 @@ mod tests {
             let p = Params {
                 max_mismatches,
                 max_hits: 500,
+                ..Params::default()
             };
             let scanned = offtarget::search("g", spacer, &n, &space, &p).expect("scan");
             let indexed = index.search("g", spacer, &n, &p).expect("index");
@@ -1137,6 +1146,7 @@ mod tests {
                 &Params {
                     max_mismatches: 1,
                     max_hits: 50,
+                    ..Params::default()
                 },
             )
             .expect("searched");
@@ -1176,6 +1186,7 @@ mod tests {
         let p = Params {
             max_mismatches: 3,
             max_hits: 100,
+            ..Params::default()
         };
         assert_eq!(
             back.search("g", &spacer, &n, &p).expect("searched").hits,

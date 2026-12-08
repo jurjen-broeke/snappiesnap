@@ -103,6 +103,13 @@ pub fn cut(m: &Molecule, n: &Nuclease, guides: &[Guide<'_>]) -> Result<CutReport
             "more than {MAX_BREAKS} guides at once"
         )));
     }
+    if n.targets_rna() {
+        return Err(CrisprError::Invalid(format!(
+            "{} cuts the transcript, not this molecule: there is no break in the DNA to \
+             simulate",
+            n.name
+        )));
+    }
     let len = m.len();
     let mut notes = Vec::new();
     let mut breaks: Vec<Break> = Vec::new();

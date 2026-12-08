@@ -18,6 +18,8 @@ use crate::theme::Tokens;
 pub enum CrisprAction {
     /// Run `crispr_guides` with these params.
     Design(Value),
+    /// Run `crispr_rna_guides` with these params: guides against a transcript.
+    RnaDesign(Value),
     /// Select a protospacer on the molecule.
     Select(Range),
     /// Keep a guide: `crispr_add_guide` params.
@@ -146,6 +148,8 @@ pub struct ShownHit {
     /// Which positions differ, 1-based from the 5' end of the spacer.
     pub positions: Vec<usize>,
     pub in_seed: bool,
+    /// The looped-out base in words, when this hit needed a bulge.
+    pub bulge: Option<String>,
     pub score: Option<f64>,
     pub in_features: Vec<String>,
     pub exact: bool,
@@ -268,6 +272,10 @@ pub struct CrisprState {
     pub ot_all_open: bool,
     /// A FASTA or GenBank file to search as well: a genome, a transcriptome, a vector set.
     pub ot_file: String,
+    /// Also find sites that need one base to loop out of the duplex (Lin 2014).
+    pub ot_bulges: bool,
+    /// Mismatches allowed beside a bulge.
+    pub ot_bulge_mismatches: usize,
     /// What the last index build said.
     pub index_result: Option<Result<String, String>>,
     /// What the last off-target search found.
@@ -302,6 +310,43 @@ pub struct CrisprState {
     pub pe_pe3: bool,
     /// What the last prime edit previewed or made.
     pub prime_edits: Option<Result<PrimeEdit, String>>,
+    /// Which type VI nuclease to design RNA-targeting guides with.
+    pub rna_nuclease: String,
+    /// Read the bottom strand as the message instead of the top one.
+    pub rna_reverse: bool,
+    /// How many RNA-targeting guides to return.
+    pub rna_count: usize,
+    /// Only look inside the selection.
+    pub rna_selection_only: bool,
+    /// What the last RNA-targeting design found.
+    pub rna_guides: Option<Result<RnaGuides, String>>,
+}
+
+/// One guide against a transcript, as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownRnaGuide {
+    /// The crRNA spacer, written as RNA.
+    pub spacer: String,
+    /// The stretch of message it pairs with.
+    pub target: String,
+    pub range: Range,
+    pub gc: f64,
+    pub score: f64,
+    /// ΔG of the spacer's own fold, and of the target window's.
+    pub spacer_fold: Option<f64>,
+    pub target_fold: Option<f64>,
+    pub in_features: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// What one RNA-targeting design found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RnaGuides {
+    pub nuclease: String,
+    pub spacer_len: usize,
+    pub found: usize,
+    pub guides: Vec<ShownRnaGuide>,
+    pub notes: Vec<String>,
 }
 
 impl Default for CrisprState {
@@ -328,6 +373,8 @@ impl Default for CrisprState {
             ot_mismatches: 3,
             ot_all_open: false,
             ot_file: String::new(),
+            ot_bulges: false,
+            ot_bulge_mismatches: 2,
             index_result: None,
             off_targets: None,
             joining: None,
@@ -345,6 +392,11 @@ impl Default for CrisprState {
             pe_homology: snappiesnap_engine::bio::crispr::prime::DEFAULT_HOMOLOGY,
             pe_pe3: true,
             prime_edits: None,
+            rna_nuclease: "RfxCas13d".to_string(),
+            rna_reverse: false,
+            rna_count: 20,
+            rna_selection_only: true,
+            rna_guides: None,
         }
     }
 }
@@ -409,6 +461,8 @@ impl CrisprState {
             "nuclease": self.nuclease,
             "max_mismatches": self.ot_mismatches,
             "all_open": self.ot_all_open,
+            "bulges": self.ot_bulges,
+            "bulge_mismatches": self.ot_bulge_mismatches,
         });
         let file = self.ot_file.trim();
         if let (false, Some(o)) = (file.is_empty(), p.as_object_mut()) {
@@ -629,6 +683,36 @@ impl CrisprState {
     }
 
     /// Keep the command's answer.
+    /// The `crispr_rna_guides` params for the type VI nuclease and strand chosen.
+    pub fn rna_params(&self, target: Option<Range>) -> Value {
+        let mut p = json!({
+            "nuclease": self.rna_nuclease,
+            "count": self.rna_count.clamp(1, 500),
+            "strand": if self.rna_reverse { "reverse" } else { "forward" },
+        });
+        if let (Some(r), Some(o)) = (target, p.as_object_mut()) {
+            o.insert("range".to_string(), json!(r));
+        }
+        p
+    }
+
+    /// Keep what `crispr_rna_guides` answered.
+    pub fn set_rna_guides(&mut self, answer: Result<Value, String>) {
+        self.rna_guides = Some(answer.map(|v| {
+            RnaGuides {
+                nuclease: text_at(&v, "nuclease"),
+                spacer_len: v.get("spacer_len").and_then(Value::as_u64).unwrap_or(0) as usize,
+                found: v.get("found").and_then(Value::as_u64).unwrap_or(0) as usize,
+                guides: v
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_rna_guide).collect())
+                    .unwrap_or_default(),
+                notes: strings(v.get("notes")),
+            }
+        }));
+    }
+
     pub fn set_results(&mut self, answer: Result<Value, String>) {
         match answer {
             Ok(v) => {
@@ -719,6 +803,20 @@ fn parse_nick(v: &Value) -> Option<ShownNick> {
     })
 }
 
+fn parse_rna_guide(v: &Value) -> Option<ShownRnaGuide> {
+    Some(ShownRnaGuide {
+        spacer: v.get("spacer")?.as_str()?.to_string(),
+        target: v.get("target")?.as_str()?.to_string(),
+        range: serde_json::from_value(v.get("range")?.clone()).ok()?,
+        gc: v.get("gc_percent").and_then(Value::as_f64).unwrap_or(0.0),
+        score: v.get("score").and_then(Value::as_f64).unwrap_or(0.0),
+        spacer_fold: v.get("spacer_fold").and_then(Value::as_f64),
+        target_fold: v.get("target_fold").and_then(Value::as_f64),
+        in_features: strings(v.get("in_features")),
+        warnings: strings(v.get("warnings")),
+    })
+}
+
 fn parse_hit(v: &Value) -> Option<ShownHit> {
     let locus = v.get("where")?;
     let range = serde_json::from_value(locus.get("range")?.clone()).ok()?;
@@ -741,10 +839,28 @@ fn parse_hit(v: &Value) -> Option<ShownHit> {
             })
             .unwrap_or_default(),
         in_seed: v.get("in_seed").and_then(Value::as_bool).unwrap_or(false),
+        bulge: v.get("bulge").and_then(bulge_text),
         score: v.get("score").and_then(Value::as_f64),
         in_features: strings(v.get("in_features")),
         exact: v.get("exact").and_then(Value::as_bool).unwrap_or(false),
     })
+}
+
+/// A bulge as one short phrase: which side the extra base is on, and where.
+fn bulge_text(v: &Value) -> Option<String> {
+    let kind = v.get("kind")?.as_str()?;
+    let at = v.get("at")?.as_u64()?;
+    let side = match kind {
+        "dna" => "DNA",
+        "rna" => "RNA",
+        other => other,
+    };
+    let base = v
+        .get("base")
+        .and_then(Value::as_str)
+        .map(|b| format!(" {b}"))
+        .unwrap_or_default();
+    Some(format!("{side}{base} at {at}"))
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -1613,6 +1729,32 @@ pub fn show_offtargets(
             action = Some(CrisprAction::BuildIndex(state.index_params()));
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut state.ot_bulges, "and bulges")
+            .on_hover_text(
+                "Also find sites that need one base to loop out of the duplex: an extra base \
+                 in the DNA, or one missing from it (Lin et al. 2014). Off by default, because \
+                 the search costs more and the list grows. A bulged hit carries no MIT/Hsu \
+                 score: those weights are for substitutions",
+            );
+        if state.ot_bulges {
+            ui.label("with up to");
+            ui.add(
+                egui::DragValue::new(&mut state.ot_bulge_mismatches)
+                    .range(0..=6)
+                    .suffix(" beside it"),
+            )
+            .on_hover_text("Mismatches allowed alongside the bulge, which has its own budget");
+            ui.add(
+                egui::Label::new(
+                    RichText::new("an index can't answer this, so the file is scanned")
+                        .small()
+                        .color(t.text_muted),
+                )
+                .wrap(),
+            );
+        }
+    });
     match &state.index_result {
         Some(Ok(m)) => {
             ui.add(egui::Label::new(RichText::new(m).small().color(t.text_muted)).wrap());
@@ -1667,10 +1809,19 @@ fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<Crispr
     );
     egui::Grid::new("crispr-offtargets")
         .striped(true)
-        .num_columns(7)
+        .num_columns(8)
         .spacing(vec2(14.0, 4.0))
         .show(ui, |ui| {
-            for h in ["Where", "Protospacer", "PAM", "Diff", "Seed", "Score", "In"] {
+            for h in [
+                "Where",
+                "Protospacer",
+                "PAM",
+                "Diff",
+                "Seed",
+                "Bulge",
+                "Score",
+                "In",
+            ] {
                 ui.label(RichText::new(h).small().color(t.text_muted));
             }
             ui.end_row();
@@ -1725,6 +1876,19 @@ fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<Crispr
                      tolerates least",
                 );
                 ui.label(
+                    RichText::new(hit.bulge.clone().unwrap_or_else(|| "-".to_string()))
+                        .small()
+                        .color(if hit.bulge.is_some() {
+                            t.text
+                        } else {
+                            t.text_muted
+                        }),
+                )
+                .on_hover_text(
+                    "Which strand carries the base that loops out, and where it sits: a DNA \
+                     bulge is an extra base in the DNA, an RNA bulge one missing from it",
+                );
+                ui.label(
                     RichText::new(match hit.score {
                         Some(s) => round1(s),
                         None => "-".to_string(),
@@ -1757,6 +1921,179 @@ fn round1(v: f64) -> String {
     }
 }
 
+/// Designing guides for a type VI nuclease, which cuts a transcript instead of editing DNA.
+pub fn show_rna_guides(
+    ui: &mut Ui,
+    t: &Tokens,
+    session: &Session,
+    state: &mut CrisprState,
+) -> Option<CrisprAction> {
+    let mut action = None;
+    let doc = session.document()?;
+    let len = doc.molecule.len();
+    let selection = doc.selection.filter(|s| !s.is_empty());
+    // Only the type VI rows: the rest cut DNA and are designed for above.
+    let type6: Vec<String> = snappiesnap_engine::bio::crispr::nuclease::builtin()
+        .values()
+        .filter(|n| n.targets_rna())
+        .map(|n| n.name.clone())
+        .collect();
+    if type6.is_empty() {
+        return None;
+    }
+    if !type6.contains(&state.rna_nuclease) {
+        state.rna_nuclease = type6.first().cloned().unwrap_or_default();
+    }
+
+    ui.label(RichText::new("Knock a transcript down (Cas13)").strong());
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "A type VI nuclease binds and cuts RNA, so these guides knock a message down \
+                 and leave the construct as it is. There is no PAM, so every window along the \
+                 message is a candidate.",
+            )
+            .small()
+            .color(t.text_muted),
+        )
+        .wrap(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label("with");
+        egui::ComboBox::from_id_salt("crispr-rna-nuclease")
+            .selected_text(&state.rna_nuclease)
+            .show_ui(ui, |ui| {
+                for n in &type6 {
+                    ui.selectable_value(&mut state.rna_nuclease, n.clone(), n);
+                }
+            });
+        ui.label("reading the");
+        egui::ComboBox::from_id_salt("crispr-rna-strand")
+            .selected_text(if state.rna_reverse {
+                "bottom strand"
+            } else {
+                "top strand"
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.rna_reverse, false, "top strand");
+                ui.selectable_value(&mut state.rna_reverse, true, "bottom strand");
+            })
+            .response
+            .on_hover_text(
+                "Which strand of this document is the message. Nothing guesses it: a gene has \
+                 a direction the sequence alone does not show, and guessing wrong would design \
+                 every guide backwards",
+            );
+        ui.label("as the message, show");
+        ui.add(egui::DragValue::new(&mut state.rna_count).range(1..=500));
+        if let Some(r) = selection {
+            ui.checkbox(
+                &mut state.rna_selection_only,
+                format!("only in {}..{}", r.start + 1, end1(r, len)),
+            );
+        }
+        if ui.button("Design").clicked() {
+            let target = selection.filter(|_| state.rna_selection_only);
+            action = Some(CrisprAction::RnaDesign(state.rna_params(target)));
+        }
+    });
+
+    match &state.rna_guides {
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
+        }
+        Some(Ok(r)) => {
+            ui.label(
+                RichText::new(format!(
+                    "{} window{} of {} bases, best first.",
+                    r.found,
+                    if r.found == 1 { "" } else { "s" },
+                    r.spacer_len
+                ))
+                .small()
+                .color(t.text_muted),
+            );
+            egui::Grid::new("crispr-rna-guides")
+                .striped(true)
+                .num_columns(6)
+                .spacing(vec2(14.0, 4.0))
+                .show(ui, |ui| {
+                    for h in ["At", "crRNA spacer (5'->3')", "GC", "Fold", "Score", "In"] {
+                        ui.label(RichText::new(h).small().color(t.text_muted));
+                    }
+                    ui.end_row();
+                    for g in &r.guides {
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}", g.range.start + 1)).small(),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Click to select the stretch it pairs with")
+                            .clicked()
+                        {
+                            action = Some(CrisprAction::Select(g.range));
+                        }
+                        let spacer = ui.add(
+                            egui::Label::new(RichText::new(&g.spacer).monospace().small())
+                                .sense(Sense::click()),
+                        );
+                        if spacer
+                            .on_hover_text(format!(
+                                "Pairs with {}\nClick to copy the spacer. The direct repeat it \
+                                 has to be fused to is not shipped: see the notes below",
+                                g.target
+                            ))
+                            .clicked()
+                        {
+                            action = Some(CrisprAction::Copy(g.spacer.clone()));
+                        }
+                        ui.label(RichText::new(format!("{:.0}%", g.gc)).small());
+                        // The spacer's own fold and the target window's, the two numbers a
+                        // sequence can honestly give.
+                        let fold = |v: Option<f64>| match v {
+                            Some(x) => format!("{x:.1}"),
+                            None => "-".to_string(),
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                fold(g.spacer_fold),
+                                fold(g.target_fold)
+                            ))
+                            .small(),
+                        )
+                        .on_hover_text(
+                            "RNA \u{394}G of the most stable fold of the spacer, then of the \
+                             target window on its own, kcal/mol. The target number is this \
+                             window only, not the fold of the whole message",
+                        );
+                        let score = ui.label(RichText::new(round1(g.score)).small());
+                        if !g.warnings.is_empty() {
+                            score.on_hover_text(g.warnings.join("\n"));
+                        }
+                        ui.label(
+                            RichText::new(if g.in_features.is_empty() {
+                                "-".to_string()
+                            } else {
+                                g.in_features.join(", ")
+                            })
+                            .small()
+                            .color(t.text_muted),
+                        );
+                        ui.end_row();
+                    }
+                });
+            for n in &r.notes {
+                ui.add(egui::Label::new(RichText::new(n).small().color(t.text_muted)).wrap());
+            }
+        }
+        None => {}
+    }
+    action
+}
+
 pub fn show(
     ui: &mut Ui,
     t: &Tokens,
@@ -1770,9 +2107,11 @@ pub fn show(
     };
     let len = doc.molecule.len();
     let selection = doc.selection.filter(|s| !s.is_empty());
+    // The DNA nucleases only: a type VI row cuts RNA and is designed for in its own block.
     let nucleases: Vec<String> = snappiesnap_engine::bio::crispr::nuclease::builtin()
-        .keys()
-        .cloned()
+        .values()
+        .filter(|n| !n.targets_rna())
+        .map(|n| n.name.clone())
         .collect();
 
     ui.label(RichText::new("Design guide RNAs").strong());
@@ -2384,9 +2723,34 @@ mod tests {
             "{:?}",
             state.prime_edits
         );
+        // And off-targets with a bulge allowed, so the Bulge column has something in it.
+        state.ot_bulges = true;
+        state.ot_bulge_mismatches = 1;
+        state.ot_file.clear();
+        let answer = session
+            .execute("crispr_offtargets", state.offtarget_params())
+            .map_err(|e| e.message);
+        state.set_off_targets(answer);
+        assert!(
+            matches!(&state.off_targets, Some(Ok(r)) if r.hits.iter().any(|h| h.bulge.is_some())),
+            "no bulged hit: {:?}",
+            state.off_targets
+        );
+        // And guides for a type VI nuclease against the same sequence read as a message.
+        state.rna_count = 4;
+        state.rna_selection_only = false;
+        let answer = session
+            .execute("crispr_rna_guides", state.rna_params(None))
+            .map_err(|e| e.message);
+        state.set_rna_guides(answer);
+        assert!(
+            matches!(&state.rna_guides, Some(Ok(r)) if r.guides.len() == 4),
+            "{:?}",
+            state.rna_guides
+        );
         let image = crate::offscreen::render(
             1400,
-            1700,
+            2100,
             1.0,
             |ctx| t.apply(ctx),
             |ui| {
@@ -2402,6 +2766,8 @@ mod tests {
                     show_base_edit(ui, &t, &session, &mut state);
                     ui.separator();
                     show_prime_edit(ui, &t, &session, &mut state);
+                    ui.separator();
+                    show_rna_guides(ui, &t, &session, &mut state);
                 });
             },
         )

@@ -91,6 +91,14 @@ pub enum CutGeometry {
     /// No break at all: a base editor, a prime editor or dCas9 binding only. The edit such a
     /// protein makes is modelled separately.
     None,
+    /// Cleaves the **target RNA**, not DNA, and at no position we can predict: a type VI
+    /// nuclease (Cas13). The DNA of the molecule is left untouched, so there is no break, no
+    /// repair and no edited construct; what the guide does is knock the transcript down.
+    ///
+    /// Cas13 cuts within single-stranded regions of the bound transcript at residues its
+    /// HEPN domains prefer, and no reference checked in development gives a cut position a
+    /// design tool could state, so none is claimed.
+    Rna,
 }
 
 /// How the guide is made and delivered, which decides what a user has to order.
@@ -103,6 +111,9 @@ pub enum Chemistry {
     CrRnaTracr,
     /// A crRNA only, with the repeat-derived handle 5' of the spacer (Cas12a).
     CrRnaOnly,
+    /// A crRNA only, with the direct repeat 5' of the spacer, for a type VI nuclease targeting
+    /// RNA (Cas13). The repeat itself is not supplied: see [`builtin`].
+    CrRnaType6,
 }
 
 /// The kind of overhang a break leaves, derived from the two cut positions.
@@ -144,6 +155,12 @@ pub struct Nuclease {
     /// PAM as upper-case IUPAC, 5'→3' on the protospacer strand.
     pub pam: String,
     pub pam_side: PamSide,
+    /// Whether this nuclease requires a PAM at all.
+    ///
+    /// `false` for the type VI nucleases, which bind RNA and need no PAM: their `pam` is `N`,
+    /// which constrains nothing, and a report prints "no PAM requirement" rather than that `N`.
+    /// Reported protospacer-flanking-site preferences are **not** applied: see [`builtin`].
+    pub pam_required: bool,
     /// Shortest usable spacer, in bases.
     pub min_spacer: usize,
     /// Longest usable spacer, in bases.
@@ -162,6 +179,23 @@ impl Nuclease {
     /// Whether `spacer` is a length this nuclease can use.
     pub fn accepts_spacer(&self, spacer: usize) -> bool {
         spacer >= self.min_spacer && spacer <= self.max_spacer
+    }
+
+    /// Whether this nuclease cuts RNA rather than DNA (a type VI nuclease, Cas13).
+    ///
+    /// Everything that edits a construct — [`CutSite`], repair, base and prime editing — is
+    /// about DNA, and refuses one of these rather than returning a break that does not happen.
+    pub fn targets_rna(&self) -> bool {
+        matches!(self.cut, CutGeometry::Rna)
+    }
+
+    /// The PAM as a report should print it: the pattern, or that there is no requirement.
+    pub fn pam_text(&self) -> String {
+        if self.pam_required {
+            self.pam.clone()
+        } else {
+            "no PAM requirement".to_string()
+        }
     }
 
     /// Where this nuclease cuts, given a protospacer and the strand it lies on.
@@ -222,7 +256,8 @@ impl Nuclease {
             }
         };
         match self.cut {
-            CutGeometry::None => none,
+            // A type VI nuclease cuts the transcript, not this molecule.
+            CutGeometry::None | CutGeometry::Rna => none,
             CutGeometry::Blunt { from_pam } => {
                 let cut = at(from_pam);
                 CutSite {
@@ -346,13 +381,15 @@ fn make(
             protospacer,
             target,
         } => &[protospacer, target],
-        CutGeometry::None => &[],
+        CutGeometry::None | CutGeometry::Rna => &[],
     };
     if offsets.iter().any(|o| o.abs() > MAX_OFFSET) {
         return Err(NucleaseError::new(name, "a cut offset is too large"));
     }
     Ok(Nuclease {
         name: name.to_string(),
+        // A type VI nuclease needs no PAM; its `N` stands for exactly that.
+        pam_required: !matches!(cut, CutGeometry::Rna),
         pam,
         pam_side,
         min_spacer: min,
@@ -373,10 +410,37 @@ fn make(
 /// (Zetsche 2015). The Cas9 nickases follow from which nuclease domain is inactivated: D10A
 /// kills RuvC, which cuts the non-target strand, leaving HNH to nick the target strand; H840A
 /// kills HNH, leaving RuvC to nick the protospacer strand (Jinek 2012, Ran 2013).
+///
+/// # The type VI rows (Cas13), and what is deliberately not claimed
+///
+/// LwaCas13a, PspCas13b and RfxCas13d bind and cut **RNA**. Three things about them are stated
+/// as rules of the table, and three are left out on purpose:
+///
+/// - **No PAM.** Type VI nucleases need none, so the `pam` field is `N`, which constrains
+///   nothing, and [`Nuclease::pam_required`] is false so a report says "no PAM requirement"
+///   instead of printing that `N`.
+/// - **No protospacer flanking site.** A 3' non-G PFS was reported for LshCas13a in vitro and
+///   is widely quoted, but the sources checked in development disagree over whether it carries
+///   to LwaCas13a in cells, PspCas13b's reported 5' and 3' preferences are contradicted by
+///   other reviews, and Cas13d is reported to have no requirement at all. A preference we
+///   cannot pin down would quietly rule out good guides, so none is applied.
+/// - **No cut position.** [`CutGeometry::Rna`] says the enzyme cuts the transcript and names no
+///   offset, because none of these papers gives one a design tool could use.
+/// - **No direct repeat sequence.** The crRNA is the spacer fused to the ortholog's direct
+///   repeat, and as with the Cas9 sgRNA scaffold no reference checked here confirmed one to the
+///   standard a lab reagent needs, so the repeat is not supplied and the spacer is reported
+///   alone.
+/// - **No collateral activity, and no knockdown efficiency.** Cas13a cuts bystander RNA once
+///   activated; that is a property of the experiment, not of a sequence, and nothing here
+///   predicts either it or how far a message will drop.
+///
+/// The default spacer lengths (28, 30 and 22 bases) are the lengths the cited work used, and
+/// each row's notes say so; the allowed ranges are wider because reviews disagree over them,
+/// and the caller may ask for any length in range.
 pub fn builtin() -> &'static BTreeMap<String, Nuclease> {
     static CELL: OnceLock<BTreeMap<String, Nuclease>> = OnceLock::new();
     CELL.get_or_init(|| {
-        use Chemistry::{CrRnaOnly, SgRna};
+        use Chemistry::{CrRnaOnly, CrRnaType6, SgRna};
         use CutGeometry::{Blunt, Nick, Staggered};
         use NickedStrand::{Protospacer, Target};
         use PamSide::{FivePrime, ThreePrime};
@@ -512,6 +576,55 @@ pub fn builtin() -> &'static BTreeMap<String, Nuclease> {
                 "Qi L. S. et al. (2013) Cell 152:1173-1183",
                 &["binds without cutting (CRISPRi, imaging, base and prime editor scaffolds)"],
             ),
+            // The type VI nucleases: these cut RNA. Their PAM field is N because they have no
+            // PAM; see the module docs on what is and is not claimed for them.
+            make(
+                "LwaCas13a",
+                "N",
+                ThreePrime,
+                (20, 30, 28),
+                CutGeometry::Rna,
+                CrRnaType6,
+                "Abudayyeh O. O. et al. (2017) Nature 550:280-284; Abudayyeh O. O. et al. \
+                 (2016) Science 353:aaf5573",
+                &[
+                    "cuts the transcript, not the DNA: this knocks a message down, it does not \
+                     edit a construct",
+                    "no PAM, and no flanking-site requirement is applied: see the notes below",
+                    "a 28-base spacer is the length these protocols use",
+                ],
+            ),
+            make(
+                "PspCas13b",
+                "N",
+                ThreePrime,
+                (22, 30, 30),
+                CutGeometry::Rna,
+                CrRnaType6,
+                "Cox D. B. T. et al. (2017) Science 358:1019-1027",
+                &[
+                    "cuts the transcript, not the DNA",
+                    "the ortholog the REPAIR A-to-I editor was built on, as catalytically dead \
+                     dCas13b fused to ADAR2",
+                    "a 30-base spacer is the length that work used",
+                ],
+            ),
+            make(
+                "RfxCas13d",
+                "N",
+                ThreePrime,
+                (20, 30, 22),
+                CutGeometry::Rna,
+                CrRnaType6,
+                "Konermann S. et al. (2018) Cell 173:665-676; Zhang C. et al. (2018) Cell \
+                 175:212-223",
+                &[
+                    "cuts the transcript, not the DNA",
+                    "also called CasRx; the smallest of the three, and the usual choice for \
+                     knockdown",
+                    "a 22-base spacer is the length these protocols use",
+                ],
+            ),
         ];
         rows.into_iter()
             .flatten()
@@ -612,6 +725,7 @@ fn parse_line(line: &str) -> Result<Nuclease, NucleaseError> {
     let mut parts = cut_field.split(':');
     let cut = match parts.next().unwrap_or("") {
         "none" => CutGeometry::None,
+        "rna" => CutGeometry::Rna,
         "blunt" => CutGeometry::Blunt {
             from_pam: offset(parts.next().ok_or_else(|| err("blunt needs an offset"))?)?,
         },
@@ -647,7 +761,8 @@ fn parse_line(line: &str) -> Result<Nuclease, NucleaseError> {
         }
         other => {
             return Err(err(&format!(
-                "'{other}' isn't a cut: write blunt:3, staggered:18/23, nick:target:3 or none"
+                "'{other}' isn't a cut: write blunt:3, staggered:18/23, nick:target:3, rna or \
+                 none"
             )));
         }
     };
@@ -658,9 +773,10 @@ fn parse_line(line: &str) -> Result<Nuclease, NucleaseError> {
         "sgrna" | "sgRNA" => Chemistry::SgRna,
         "crrna+tracr" | "crrna_tracr" => Chemistry::CrRnaTracr,
         "crrna" | "crRNA" => Chemistry::CrRnaOnly,
+        "crrna6" | "crrna_type6" => Chemistry::CrRnaType6,
         other => {
             return Err(err(&format!(
-                "'{other}' isn't a chemistry: write sgrna, crrna+tracr or crrna"
+                "'{other}' isn't a chemistry: write sgrna, crrna+tracr, crrna or crrna6"
             )));
         }
     };

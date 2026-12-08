@@ -4,6 +4,16 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.56.0 (2026-12-08)
+
+### Added
+
+- **Guides are folded as RNA, because a guide is RNA.** The free energy of a spacer folding on itself was computed with DNA parameters and labelled as an approximation. It now uses RNA nearest-neighbour parameters (Xia et al. 1998 for the helix, Mathews et al. 2004 for the loop), which means G pairs with U as it really does and an RNA stem is rated as stable as it really is. The threshold a spacer is flagged against is a screening cutoff of ours, not a published one, and says so.
+- **Off-target search finds bulges.** Cas9 also cuts sites that differ from the guide by a single inserted or deleted base, not just by substitutions (Lin et al. 2014). Tick *and bulges* in the off-target block and the search also finds sites one base longer than the spacer (an extra base in the DNA) and one base shorter (a base of the guide looping out), with their own mismatch budget beside them. Each hit says which strand carries the looped-out base and where it sits. A bulged hit carries no MIT/Hsu score: those weights are for substitutions, and stretching them to a gapped alignment would invent a number.
+- **Cas13: knock a transcript down.** Three type VI nucleases — LwaCas13a, PspCas13b and RfxCas13d (CasRx) — join the table. They bind and cut RNA, so they leave the construct alone, and the new *Knock a transcript down* block in the CRISPR tab designs guides against a message: there is no PAM, so every window along it is a candidate, ranked by GC, by runs that a U6 cassette would stop at, and by how hard the spacer and the target window fold. You say which strand is the message; nothing guesses it.
+- **What Cas13 is not told to do is written down beside the answer**: no flanking-site preference is applied (the reported ones disagree between sources), no cut position is claimed, no direct repeat sequence is supplied, and neither knockdown efficiency nor collateral activity is modelled. A type VI nuclease is refused where DNA guides, breaks, repairs and base or prime edits are designed, rather than quietly producing a break that does not happen.
+- **Also available headless** as the `crispr_rna_guides` command, with `bulges` and `bulge_mismatches` on `crispr_offtargets`, and `targets_rna`, `pam_required` and `pam_text` on every row `crispr_nucleases` lists.
+
 ## 0.55.0 (2026-12-08)
 
 ### Added

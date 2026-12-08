@@ -20,9 +20,11 @@
 //! - For a knock-in, the cut must fall close to the edit: homology-directed repair falls off
 //!   steeply with distance from the break (Elliott B. et al. (1998) Mol. Cell. Biol.
 //!   18:93-101).
-//! - No hairpin in the spacer. The free energy comes from [`crate::structure`], whose
-//!   parameters are for DNA; for an RNA guide that is an approximation, and the warning says
-//!   so rather than claiming otherwise.
+//! - No hairpin in the spacer. The free energy comes from [`crate::structure::hairpin_rna`],
+//!   which uses RNA nearest-neighbour parameters (Xia 1998 for the helix, Mathews 2004 for the
+//!   loop) because the guide is RNA: G·U wobbles pair, and an RNA stem is more stable than the
+//!   DNA stem of the same sequence. The threshold it is flagged against is a screening cutoff
+//!   of our own, not a published one, and [`crate::structure::RNA_HAIRPIN_WARN`] says so.
 //!
 //! A score here is sequence-based only. It says nothing about chromatin, expression or
 //! delivery, and a well-scoring guide can still fail in cells.
@@ -144,6 +146,13 @@ pub fn candidates(m: &Molecule, n: &Nuclease, o: &Options) -> Result<Report, Cri
         return Err(CrisprError::Invalid(
             "guides are designed against DNA or RNA, not a protein sequence".to_string(),
         ));
+    }
+    if n.targets_rna() {
+        return Err(CrisprError::Invalid(format!(
+            "{} is a type VI nuclease: it cuts a transcript, not this DNA. Design its guides \
+             with the RNA guide command instead",
+            n.name
+        )));
     }
     let spacer_len = o.spacer_len.unwrap_or(n.default_spacer);
     if !n.accepts_spacer(spacer_len) {
@@ -538,15 +547,15 @@ fn score(
         }
     }
 
-    // A hairpin in the spacer. The parameters are for DNA, so the number is an estimate.
-    if let Some(h) = structure::hairpin(spacer, &o.conditions)
-        && h.dg <= structure::HAIRPIN_WARN
+    // A hairpin in the spacer, by the RNA model: the guide is RNA, and an RNA helix of the
+    // same sequence is more stable than the DNA one.
+    if let Some(h) = structure::hairpin_rna(spacer, &o.conditions)
+        && h.dg <= structure::RNA_HAIRPIN_WARN
     {
-        penalty += (2.0 * (structure::HAIRPIN_WARN - h.dg)).min(15.0);
+        penalty += (2.0 * (structure::RNA_HAIRPIN_WARN - h.dg)).min(15.0);
         warnings.push(format!(
-            "the spacer folds on itself (ΔG {:.1} kcal/mol, from DNA parameters: an estimate for \
-             an RNA guide)",
-            h.dg
+            "the spacer folds on itself (RNA ΔG {:.1} kcal/mol over {} base pairs)",
+            h.dg, h.stem
         ));
     }
 

@@ -1,4 +1,6 @@
-//! Secondary structure of primers: hairpins and dimers, by free energy.
+//! Secondary structure of primers and guides: hairpins and dimers, by free energy.
+//!
+//! # DNA
 //!
 //! Stacks use the nearest-neighbour ΔH/ΔS of [`crate::tm`] (SantaLucia 1998) with its salt
 //! correction, evaluated at 37 °C: ΔG = ΔH − T·ΔS. Duplexes between two strands (dimers) add the
@@ -7,14 +9,34 @@
 //! motifs", Annu. Rev. Biophys. Biomol. Struct. 33:415-440, Table 4, with its logarithmic
 //! extrapolation for longer loops).
 //!
+//! # RNA
+//!
+//! A guide RNA is RNA, and DNA parameters are the wrong ones for it: an RNA helix of the same
+//! sequence is markedly more stable, and RNA pairs G with U where DNA does not. [`hairpin_rna`]
+//! and [`dimers_rna`] therefore use the RNA model instead, so a number reported for a guide is
+//! not a DNA approximation standing in for one. See [`rna`] for the parameters and their
+//! sources (Xia 1998 for the helix, Mathews 2004 for the loop), and for what the RNA model here
+//! leaves out.
+//!
+//! # What this is, and what it is not
+//!
 //! Only ungapped, perfectly paired stretches are considered (no internal mismatches, bulges or
 //! loops inside a stem), so values are those of the most stable simple structure: a fast
 //! screening estimate in the spirit of the checks oligo suppliers recommend, not a full
-//! folding prediction.
+//! folding prediction. A structure prediction program that explores every fold will report a
+//! lower free energy for the same sequence.
 
 use serde::Serialize;
 
 use crate::tm::TmConditions;
+
+/// Which nucleic acid a sequence is, and so which nearest-neighbour parameters apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Polymer {
+    #[default]
+    Dna,
+    Rna,
+}
 
 /// 37 °C in kelvin.
 const T37: f64 = 310.15;
@@ -33,6 +55,126 @@ pub const DIMER_WARN: f64 = -9.0;
 pub const DIMER_3PRIME_WARN: f64 = -5.0;
 pub const HAIRPIN_WARN: f64 = -3.0;
 pub const HAIRPIN_3PRIME_WARN: f64 = -2.0;
+
+/// Threshold for flagging the fold of a guide RNA's spacer (kcal/mol, ΔG°37 by the RNA model).
+///
+/// Unlike the primer thresholds above, this one is **not** a published cutoff: no reference
+/// checked in development gives a free energy beyond which a spacer is known to fail. It is set
+/// where it is because an RNA helix is more stable than the DNA helix of the same sequence, so
+/// the primer threshold of −3 kcal/mol would flag spacers that work. Treat it as a flag for a
+/// human to look at, not as a prediction.
+pub const RNA_HAIRPIN_WARN: f64 = -4.0;
+
+/// Nearest-neighbour parameters for RNA, at 37 °C in 1 M NaCl.
+///
+/// # Sources
+///
+/// The Watson-Crick and GU helix stacking free energies, the intermolecular initiation term and
+/// the terminal AU/GU penalty are those of Xia T., SantaLucia J. Jr., Burkard M. E., Kierzek R.,
+/// Schroeder S. J., Jiao X., Cox C., Turner D. H. (1998) "Thermodynamic parameters for an
+/// expanded nearest-neighbor model for formation of RNA duplexes with Watson-Crick base pairs",
+/// Biochemistry 37:14719-14735. The hairpin loop initiation terms are those of Mathews D. H.,
+/// Disney M. D., Childs J. L., Schroeder S. J., Zuker M., Turner D. H. (2004) PNAS
+/// 101:7287-7292. The numbers used are the machine-readable Turner 2004 tables published in the
+/// Mathews lab's Nearest Neighbor Database (`turner_2004_watson_crick_stack_dg.txt` and
+/// `turner_2004_loop_dg.txt`, NNDB 2024-05-04), which is why they carry one decimal place.
+///
+/// # What is left out, deliberately
+///
+/// The full Turner model has terms this module does not use, because it only ever evaluates a
+/// perfectly paired stem: the hairpin terminal-mismatch stack, the UU/GA and GG first-mismatch
+/// bonuses, the special triloop, tetraloop and hexaloop tables, the all-C loop penalty, the
+/// special GU closure, and the 5'GGUC/3'CUGG tandem-wobble correction. Every one of those is a
+/// bonus or a penalty on a loop or mismatch this module does not model in the first place. The
+/// practical effect is that the stated ΔG is a little less negative than a full prediction
+/// would give, so a fold this flags is real and a fold it misses may not be.
+///
+/// There is no salt correction: the Turner parameters are for 1 M NaCl and the model publishes
+/// none, so [`TmConditions`] does not enter an RNA number. A DNA one is salt-corrected.
+pub mod rna {
+    /// The canonical RNA pairs, in table order: the top-strand base first.
+    pub const PAIRS: [(u8, u8); 6] = [
+        (b'A', b'U'),
+        (b'C', b'G'),
+        (b'G', b'C'),
+        (b'G', b'U'),
+        (b'U', b'A'),
+        (b'U', b'G'),
+    ];
+
+    /// ΔG°37 (kcal/mol) of stacking one pair on another: `STACK_DG[p][q]` is the 5'→3' stack
+    /// whose 5'-most pair is `PAIRS[p]` and whose next pair is `PAIRS[q]`, as in
+    /// 5'`PAIRS[p].0 PAIRS[q].0`3' / 3'`PAIRS[p].1 PAIRS[q].1`5'.
+    ///
+    /// The two positive entries are real: the tandem wobbles 5'GG3'/3'UU5' and 5'GU3'/3'UG5'
+    /// destabilise a helix.
+    const STACK_DG: [[f64; 6]; 6] = [
+        //        AU     CG     GC     GU     UA     UG
+        /* AU */
+        [-0.9, -2.2, -2.1, -0.6, -1.1, -1.4],
+        /* CG */ [-2.1, -3.3, -2.4, -1.4, -2.1, -2.1],
+        /* GC */ [-2.4, -3.4, -3.3, -1.5, -2.2, -2.5],
+        /* GU */ [-1.3, -2.5, -2.1, -0.5, -1.4, 1.3],
+        /* UA */ [-1.3, -2.4, -2.1, -1.0, -0.9, -1.3],
+        /* UG */ [-1.0, -1.5, -1.4, 0.3, -0.6, -0.5],
+    ];
+
+    /// Intermolecular initiation, paid once by a duplex of two separate strands (Xia 1998).
+    /// A hairpin is one molecule and does not pay it.
+    pub const INIT_DG: f64 = 4.09;
+    /// Paid once for each end of a helix closed by an A·U or G·U pair (Xia 1998).
+    pub const END_PENALTY_DG: f64 = 0.45;
+    /// Paid by a self-complementary duplex (Xia 1998).
+    pub const SYMMETRY_DG: f64 = 0.43;
+
+    /// Hairpin loop initiation ΔG°37 (kcal/mol) for loops of 3 to 9 unpaired nucleotides
+    /// (Mathews 2004). The nearest-neighbour rules forbid a loop shorter than 3.
+    const HAIRPIN_INIT_DG: [f64; 7] = [5.4, 5.6, 5.7, 5.4, 6.0, 5.5, 6.4];
+
+    /// Gas constant, kcal/(K·mol), and 37 °C in kelvin, for the long-loop extrapolation.
+    const R_KCAL: f64 = 0.001_987;
+    const T37: f64 = 310.15;
+
+    /// Which of [`PAIRS`] `a` over `b` is, or `None` if they do not pair in RNA.
+    pub fn pair(a: u8, b: u8) -> Option<usize> {
+        PAIRS.iter().position(|&(x, y)| x == a && y == b)
+    }
+
+    /// Whether `a` over `b` is a canonical RNA pair: Watson-Crick, or a G·U wobble.
+    pub fn pairs_with(a: u8, b: u8) -> bool {
+        pair(a, b).is_some()
+    }
+
+    /// ΔG°37 of stacking `PAIRS[q]` 3' of `PAIRS[p]`.
+    pub fn stack_dg(p: usize, q: usize) -> Option<f64> {
+        STACK_DG.get(p)?.get(q).copied()
+    }
+
+    /// Whether a helix end closed by this pair pays [`END_PENALTY_DG`]: A·U, U·A, G·U or U·G.
+    pub fn end_penalty(p: usize) -> f64 {
+        match PAIRS.get(p) {
+            Some((b'C', _) | (b'G', b'C')) => 0.0,
+            Some(_) => END_PENALTY_DG,
+            None => 0.0,
+        }
+    }
+
+    /// Hairpin loop initiation ΔG°37 for a loop of `n` unpaired nucleotides.
+    ///
+    /// Tabulated for 3 to 9; beyond that, the extrapolation the model states:
+    /// ΔG°37(n) = ΔG°37(9) + 1.75·R·T·ln(n/9).
+    pub fn hairpin_init_dg(n: usize) -> Option<f64> {
+        if n < super::MIN_LOOP {
+            return None;
+        }
+        if let Some(dg) = HAIRPIN_INIT_DG.get(n - super::MIN_LOOP) {
+            return Some(*dg);
+        }
+        let last = *HAIRPIN_INIT_DG.last()?;
+        let longest = super::MIN_LOOP + HAIRPIN_INIT_DG.len() - 1;
+        Some(last + 1.75 * R_KCAL * T37 * (n as f64 / longest as f64).ln())
+    }
+}
 
 /// A duplex between two primers (or a primer and itself).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -63,22 +205,32 @@ pub struct Hairpin {
     pub three_prime: bool,
 }
 
-fn norm(seq: &[u8]) -> Option<Vec<u8>> {
+/// Upper-case `seq` in the polymer's own alphabet (T for DNA, U for RNA), or `None` if it is
+/// too long or holds anything but the four bases.
+fn norm(seq: &[u8], p: Polymer) -> Option<Vec<u8>> {
+    let (from, to, ok) = match p {
+        Polymer::Dna => (b'U', b'T', &b"ACGT"[..]),
+        Polymer::Rna => (b'T', b'U', &b"ACGU"[..]),
+    };
     let s: Vec<u8> = seq
         .iter()
         .map(|b| match b.to_ascii_uppercase() {
-            b'U' => b'T',
+            x if x == from => to,
             o => o,
         })
         .collect();
-    (s.len() <= MAX_LEN && s.iter().all(|b| b"ACGT".contains(b))).then_some(s)
+    (s.len() <= MAX_LEN && s.iter().all(|b| ok.contains(b))).then_some(s)
 }
 
-fn pairs_with(a: u8, b: u8) -> bool {
-    matches!(
-        (a, b),
-        (b'A', b'T') | (b'T', b'A') | (b'C', b'G') | (b'G', b'C')
-    )
+/// Whether `a` pairs with `b`: Watson-Crick for DNA, and also G·U for RNA.
+fn pairs_with(a: u8, b: u8, p: Polymer) -> bool {
+    match p {
+        Polymer::Dna => matches!(
+            (a, b),
+            (b'A', b'T') | (b'T', b'A') | (b'C', b'G') | (b'G', b'C')
+        ),
+        Polymer::Rna => rna::pairs_with(a, b),
+    }
 }
 
 /// ΔH (kcal/mol) and ΔS (cal/(K·mol), 1 M Na+) of the stacks along `s` (one strand of a
@@ -112,6 +264,61 @@ fn duplex_dg(s: &[u8], c: &TmConditions) -> Option<f64> {
     }
     ds += salt_ds(s.len(), c);
     Some(dh - T37 * ds / 1000.0)
+}
+
+/// ΔG°37 of the stacks of a perfectly paired RNA stem, plus the penalty for each of its two
+/// ends, and intermolecular initiation if the two strands are separate molecules.
+///
+/// `top` runs 5'→3'; `bottom[i]` is the base paired with `top[i]`, so `bottom` runs 3'→5'.
+/// `None` if any position is not a canonical RNA pair.
+fn rna_stem_dg(top: &[u8], bottom: &[u8], intermolecular: bool) -> Option<f64> {
+    if top.is_empty() || top.len() != bottom.len() {
+        return None;
+    }
+    let pairs: Option<Vec<usize>> = top
+        .iter()
+        .zip(bottom)
+        .map(|(&a, &b)| rna::pair(a, b))
+        .collect();
+    let pairs = pairs?;
+    let mut dg = 0.0;
+    for w in pairs.windows(2) {
+        dg += rna::stack_dg(*w.first()?, *w.get(1)?)?;
+    }
+    dg += rna::end_penalty(*pairs.first()?) + rna::end_penalty(*pairs.last()?);
+    if intermolecular {
+        dg += rna::INIT_DG;
+    }
+    Some(dg)
+}
+
+/// ΔG°37 of a perfectly paired stem, by polymer. `intermolecular` marks a duplex of two
+/// separate strands, which pays an initiation the stem of a hairpin does not.
+fn stem_dg(
+    top: &[u8],
+    bottom: &[u8],
+    p: Polymer,
+    c: &TmConditions,
+    intermolecular: bool,
+) -> Option<f64> {
+    match p {
+        Polymer::Rna => rna_stem_dg(top, bottom, intermolecular),
+        Polymer::Dna if intermolecular => duplex_dg(top, c),
+        // A DNA hairpin stem: the stacks and the salt term, with the loop penalty added by the
+        // caller in place of a duplex initiation.
+        Polymer::Dna => {
+            let (dh, ds) = stacks(top)?;
+            Some(dh - T37 * (ds + salt_ds(top.len(), c)) / 1000.0)
+        }
+    }
+}
+
+/// The loop penalty of a hairpin with `n` unpaired bases, by polymer.
+fn loop_penalty(n: usize, p: Polymer) -> Option<f64> {
+    match p {
+        Polymer::Dna => Some(loop_dg(n)),
+        Polymer::Rna => rna::hairpin_init_dg(n),
+    }
 }
 
 /// Hairpin loop ΔG°37 (SantaLucia & Hicks 2004, Table 4), interpolated between listed sizes and
@@ -151,11 +358,28 @@ fn loop_dg(n: usize) -> f64 {
     6.5
 }
 
+/// The most stable DNA dimer between `a` and `b` (both 5'->3'), and the most stable one that
+/// pairs a 3' end of either. `None` if no stretch of [`MIN_PAIRS`] pairs or the sequences
+/// aren't plain DNA.
+pub fn dimers(a: &[u8], b: &[u8], c: &TmConditions) -> Option<(Option<Dimer>, Option<Dimer>)> {
+    dimers_in(a, b, c, Polymer::Dna)
+}
+
+/// As [`dimers`], with RNA parameters: for two guide RNAs, or a guide against itself.
+pub fn dimers_rna(a: &[u8], b: &[u8], c: &TmConditions) -> Option<(Option<Dimer>, Option<Dimer>)> {
+    dimers_in(a, b, c, Polymer::Rna)
+}
+
 /// The most stable dimer between `a` and `b` (both 5'->3'), and the most stable one that pairs
 /// a 3' end of either. `None` if no stretch of [`MIN_PAIRS`] pairs or the sequences aren't
-/// plain DNA.
-pub fn dimers(a: &[u8], b: &[u8], c: &TmConditions) -> Option<(Option<Dimer>, Option<Dimer>)> {
-    let (a, b) = (norm(a)?, norm(b)?);
+/// plain bases of `p`.
+pub fn dimers_in(
+    a: &[u8],
+    b: &[u8],
+    c: &TmConditions,
+    p: Polymer,
+) -> Option<(Option<Dimer>, Option<Dimer>)> {
+    let (a, b) = (norm(a, p)?, norm(b, p)?);
     let (na, nb) = (a.len(), b.len());
     if na == 0 || nb == 0 {
         return Some((None, None));
@@ -171,7 +395,7 @@ pub fn dimers(a: &[u8], b: &[u8], c: &TmConditions) -> Option<(Option<Dimer>, Op
             if !a
                 .get(i)
                 .zip(b.get(j))
-                .is_some_and(|(&x, &y)| pairs_with(x, y))
+                .is_some_and(|(&x, &y)| pairs_with(x, y, p))
             {
                 i += 1;
                 continue;
@@ -182,13 +406,16 @@ pub fn dimers(a: &[u8], b: &[u8], c: &TmConditions) -> Option<(Option<Dimer>, Op
                 && j >= k
                 && a.get(i + k)
                     .zip(b.get(j - k))
-                    .is_some_and(|(&x, &y)| pairs_with(x, y))
+                    .is_some_and(|(&x, &y)| pairs_with(x, y, p))
             {
                 k += 1;
             }
+            // The partner of a[i + m] is b[j - m], so the stem's lower strand read 3'->5' is
+            // b[j + 1 - k .. j + 1] reversed.
+            let partner: Vec<u8> = (0..k).filter_map(|m| b.get(j - m).copied()).collect();
             if k >= MIN_PAIRS
                 && let Some(seg) = a.get(i..i + k)
-                && let Some(dg) = duplex_dg(seg, c)
+                && let Some(dg) = stem_dg(seg, &partner, p, c, true)
             {
                 let dimer = Dimer {
                     dg,
@@ -212,9 +439,19 @@ pub fn dimers(a: &[u8], b: &[u8], c: &TmConditions) -> Option<(Option<Dimer>, Op
     Some((best, best3))
 }
 
-/// The most stable hairpin of `s` (5'->3'), if any has a stem of [`MIN_PAIRS`] or more.
+/// The most stable DNA hairpin of `s` (5'->3'), if any has a stem of [`MIN_PAIRS`] or more.
 pub fn hairpin(s: &[u8], c: &TmConditions) -> Option<Hairpin> {
-    let s = norm(s)?;
+    hairpin_in(s, c, Polymer::Dna)
+}
+
+/// As [`hairpin`], with RNA parameters: how a guide RNA folds on itself.
+pub fn hairpin_rna(s: &[u8], c: &TmConditions) -> Option<Hairpin> {
+    hairpin_in(s, c, Polymer::Rna)
+}
+
+/// The most stable hairpin of `s` (5'->3'), if any has a stem of [`MIN_PAIRS`] or more.
+pub fn hairpin_in(s: &[u8], c: &TmConditions, p: Polymer) -> Option<Hairpin> {
+    let s = norm(s, p)?;
     let n = s.len();
     let mut best: Option<Hairpin> = None;
     // Stem: s[i..i+k] pairs with s[j-k..j] reversed, loop = (j - k) - (i + k).
@@ -224,7 +461,7 @@ pub fn hairpin(s: &[u8], c: &TmConditions) -> Option<Hairpin> {
             while i + k < j.saturating_sub(k + 1)
                 && s.get(i + k)
                     .zip(s.get(j - 1 - k))
-                    .is_some_and(|(&x, &y)| pairs_with(x, y))
+                    .is_some_and(|(&x, &y)| pairs_with(x, y, p))
             {
                 k += 1;
             }
@@ -237,11 +474,15 @@ pub fn hairpin(s: &[u8], c: &TmConditions) -> Option<Hairpin> {
             }
             let loop_len = (j - k) - (i + k);
             let Some(arm) = s.get(i..i + k) else { continue };
-            let Some((dh, ds)) = stacks(arm) else {
+            // The partner of s[i + m] is s[j - 1 - m].
+            let partner: Vec<u8> = (0..k).filter_map(|m| s.get(j - 1 - m).copied()).collect();
+            let (Some(stem), Some(penalty)) = (
+                stem_dg(arm, &partner, p, c, false),
+                loop_penalty(loop_len, p),
+            ) else {
                 continue;
             };
-            let ds = ds + salt_ds(k, c);
-            let dg = dh - T37 * ds / 1000.0 + loop_dg(loop_len);
+            let dg = stem + penalty;
             if best.as_ref().is_none_or(|h| dg < h.dg) {
                 best = Some(Hairpin {
                     dg,
@@ -365,6 +606,109 @@ mod tests {
         );
         let w = pair_warnings(b"TTTTTTTTGCGGCCGC", b"AAAAAAAAGCGGCCGC", &c());
         assert!(!w.is_empty());
+    }
+
+    /// The RNA helix terms, worked out by hand from the published values. The NNDB's own
+    /// worked example (Nearest Neighbor Database, Watson-Crick-Franklin helices, "non-self
+    /// complementary duplex") is 5'GCAG3'/3'CGUC5': initiation plus the stacks
+    /// (GC followed by CG), (CG followed by AU), (AU followed by CG) and (CG followed by GC),
+    /// which it totals as −6.04 kcal/mol from two-decimal parameters. The one-decimal table
+    /// this module uses gives −6.01.
+    #[test]
+    fn rna_helix_by_hand() {
+        // The four stacks of 5'GCAG3' over 3'CGUC5', read as pairs: G·C, C·G, A·U, G·C.
+        let (gc, cg, au) = (2, 1, 0);
+        assert_eq!(rna::pair(b'G', b'C'), Some(gc));
+        assert_eq!(rna::pair(b'C', b'G'), Some(cg));
+        assert_eq!(rna::pair(b'A', b'U'), Some(au));
+        let sum = rna::stack_dg(gc, cg).unwrap()
+            + rna::stack_dg(cg, au).unwrap()
+            + rna::stack_dg(au, cg).unwrap()
+            + rna::stack_dg(cg, gc).unwrap();
+        assert!((sum - (-3.4 - 2.1 - 2.2 - 2.4)).abs() < 1e-9, "{sum}");
+        let total = rna::INIT_DG + sum;
+        assert!((total - -6.01).abs() < 1e-9, "{total}");
+        // Both ends are G·C, so no end penalty; an A·U or G·U end pays 0.45.
+        assert_eq!(rna::end_penalty(gc), 0.0);
+        assert_eq!(rna::end_penalty(cg), 0.0);
+        assert_eq!(rna::end_penalty(au), rna::END_PENALTY_DG);
+        assert_eq!(rna::end_penalty(rna::pair(b'G', b'U').unwrap()), 0.45);
+        // A stack is read the same way round whichever strand you read it from:
+        // 5'AG3'/3'UC5' is 5'CU3'/3'GA5' read the other way.
+        let ua = rna::pair(b'U', b'A').unwrap();
+        assert_eq!(rna::stack_dg(au, gc), rna::stack_dg(cg, ua));
+        // The two tandem wobbles that destabilise a helix.
+        let (gu, ug) = (
+            rna::pair(b'G', b'U').unwrap(),
+            rna::pair(b'U', b'G').unwrap(),
+        );
+        assert_eq!(rna::stack_dg(gu, ug), Some(1.3));
+        assert_eq!(rna::stack_dg(ug, gu), Some(0.3));
+        // G does not pair with U in DNA, and does in RNA.
+        assert!(!pairs_with(b'G', b'T', Polymer::Dna));
+        assert!(pairs_with(b'G', b'U', Polymer::Rna));
+    }
+
+    #[test]
+    fn rna_hairpin_by_hand() {
+        // GGGG/CCCC stem around a 4-nt loop: three GG/CC stacks at −3.3 each, no end penalty
+        // (both ends are G·C), and the 4-nt loop's +5.6.
+        let h = hairpin_rna(b"GGGGAAAACCCC", &c()).unwrap();
+        assert_eq!(
+            (h.start, h.end, h.stem, h.loop_len, h.three_prime),
+            (0, 12, 4, 4, true)
+        );
+        let expected = 3.0 * -3.3 + 5.6;
+        assert!((h.dg - expected).abs() < 1e-9, "{} vs {expected}", h.dg);
+        // The same sequence as DNA is markedly less stable, which is the whole point of
+        // having RNA parameters at all.
+        let dna = hairpin(b"GGGGAAAACCCC", &c()).unwrap();
+        assert!(h.dg < dna.dg - 2.0, "rna {} dna {}", h.dg, dna.dg);
+        // T is read as U, so the same spacer written either way folds the same.
+        assert_eq!(hairpin_rna(b"GGGGTTTTCCCC", &c()).map(|x| x.stem), Some(4));
+        // A stem a DNA model cannot see, because it rests on G·U wobbles.
+        let wobble = hairpin_rna(b"GUGUGAAAAUGUGU", &c());
+        assert!(wobble.is_some(), "{wobble:?}");
+        assert!(hairpin(b"GTGTGAAAATGTGT", &c()).is_none());
+    }
+
+    #[test]
+    fn rna_loop_initiation() {
+        // Tabulated for 3 to 9 (Mathews 2004).
+        assert_eq!(rna::hairpin_init_dg(2), None);
+        assert_eq!(rna::hairpin_init_dg(3), Some(5.4));
+        assert_eq!(rna::hairpin_init_dg(6), Some(5.4));
+        assert_eq!(rna::hairpin_init_dg(9), Some(6.4));
+        // Beyond 9, the model's own extrapolation, which the published table rounds to 6.5 at
+        // 10 and 7.7 at 30.
+        let ten = rna::hairpin_init_dg(10).unwrap();
+        assert!((ten - 6.5).abs() < 0.05, "{ten}");
+        let thirty = rna::hairpin_init_dg(30).unwrap();
+        assert!((thirty - 7.7).abs() < 0.05, "{thirty}");
+        assert!(rna::hairpin_init_dg(10_000).unwrap() > thirty);
+    }
+
+    #[test]
+    fn rna_dimers_and_hostile_input() {
+        // A palindrome pairs with itself: 5'GCGC3' over 3'CGCG5', so the stacks are
+        // (GC followed by CG), (CG followed by GC), (GC followed by CG), plus initiation.
+        let (any, three) = dimers_rna(b"AAAAGCGC", b"AAAAGCGC", &c()).unwrap();
+        let three = three.unwrap();
+        assert_eq!(three.pairs, 4);
+        let expected = rna::INIT_DG + -3.4 + -2.4 + -3.4;
+        assert!((three.dg - expected).abs() < 1e-9, "{} ", three.dg);
+        assert_eq!(any.unwrap().dg, three.dg);
+        for s in [
+            &b""[..],
+            b"A",
+            b"NNNN",
+            b"ACG-U",
+            &[0xff; 5],
+            &vec![b'G'; 500],
+        ] {
+            let _ = hairpin_rna(s, &c());
+            let _ = dimers_rna(s, b"ACGU", &c());
+        }
     }
 
     #[test]

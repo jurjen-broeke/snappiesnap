@@ -19,6 +19,7 @@ pub mod mmej;
 pub mod nuclease;
 pub mod offtarget;
 pub mod prime;
+pub mod rna_guide;
 
 pub use base_edit::Editor;
 pub use edit::{Break, CutReport, Guide, Outcome, Repair, cut, repair, still_a_target};

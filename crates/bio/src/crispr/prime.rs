@@ -295,6 +295,12 @@ pub fn design(
                 n.name
             )));
         }
+        CutGeometry::Rna => {
+            return Err(CrisprError::Invalid(format!(
+                "{} cuts RNA, not DNA: prime editing rewrites a DNA construct",
+                n.name
+            )));
+        }
         CutGeometry::Staggered { .. } | CutGeometry::None => {
             return Err(CrisprError::Invalid(format!(
                 "{} doesn't make the single-strand nick in the protospacer strand that prime \
