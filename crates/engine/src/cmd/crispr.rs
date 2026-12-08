@@ -134,6 +134,33 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         .example(json!({"guide": "GCATCAGTACGTGCATTCAG"}))
         .example(json!({"guide": "grEGFP", "max_mismatches": 3, "all_open": true}))
         .example(json!({"guide": "GCATCAGTACGTGCATTCAG", "nuclease": "SpCas9", "max_mismatches": 4, "max_hits": 50})),
+        CommandSpec::session(
+            "crispr_index_build",
+            "Build Guide Index",
+            "Index every place one nuclease could cut a FASTA or GenBank file, so later off-target searches against it skip the reading and the PAM-finding and compare packed protospacers instead. Built once and kept in the app's data folder, keyed by the file and the nuclease; `crispr_offtargets` picks it up by itself when it searches that file, and falls back to a direct scan when the file has changed. The index finds exactly what a scan finds — candidates are narrowed by the PAM-proximal seed but never required to match it, so an off-target with a mismatch in the seed is found like any other. One index holds one nuclease and one spacer length (default the nuclease's own). Nothing is downloaded: the file is one you already have. `force` rebuilds an index that is already current.",
+            index_build,
+        )
+        .needs_document(false)
+        .menu("Experiments/Build Guide Index\u{2026}")
+        .example(json!({"file": "insert.fa"}))
+        .example(json!({"file": "insert.fa", "nuclease": "SpCas9", "spacer_len": 20, "force": true})),
+        CommandSpec::query(
+            "crispr_indexes",
+            "Guide Indexes",
+            "The guide indexes kept in the app's data folder: what each was built from and when, which nuclease and spacer length it holds, how many sequences, bases and sites, and whether the file it was built from is still there. Use crispr_index_build to add one and crispr_index_remove to delete one.",
+            indexes,
+        )
+        .needs_document(false)
+        .example(json!({})),
+        CommandSpec::session(
+            "crispr_index_remove",
+            "Delete Guide Index",
+            "Delete a guide index from the app's data folder, by the file it was built from (and the nuclease, if there are indexes for several). The file it was built from is not touched.",
+            index_remove,
+        )
+        .needs_document(false)
+        .example(json!({"file": "insert.fa"}))
+        .example(json!({"file": "insert.fa", "nuclease": "SpCas9"})),
         CommandSpec::query(
             "crispr_guide_oligos",
             "Guide RNA Oligos",
@@ -856,6 +883,356 @@ fn crispr_edit(s: &mut Session, p: EditParams) -> Result<Value, CmdError> {
     }))
 }
 
+// ---------------------------------------------------------------------------------------
+// Guide indexes: built once from a file, kept in the data folder, used by `crispr_offtargets`.
+// ---------------------------------------------------------------------------------------
+
+/// Where indexes are kept, inside [`crate::Platform::data_dir`].
+const INDEX_DIR: &str = "guide_indexes";
+/// The catalogue of what is in that folder, so a listing costs one small read rather than one
+/// read of every index.
+const INDEX_CATALOGUE: &str = "guide_indexes/catalogue.json";
+/// Most indexes kept at once.
+const MAX_INDEXES: usize = 50;
+
+/// One row of the catalogue: an index file and what it holds.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct IndexEntry {
+    /// The index file, inside the data folder.
+    file: String,
+    /// The file it was built from, as the user named it.
+    built_from: String,
+    nuclease: String,
+    spacer_len: usize,
+    fingerprint: String,
+    built_on: String,
+    sources: usize,
+    bases: usize,
+    sites: usize,
+    #[serde(default)]
+    skipped_ambiguous: usize,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// The data folder, or an error saying why there isn't one (the web build has none).
+fn data_dir(s: &Session) -> Result<String, CmdError> {
+    s.platform()
+        .data_dir()
+        .map(|d| d.trim_end_matches(['/', '\\']).to_string())
+        .ok_or_else(|| {
+            CmdError::new(
+                ErrorCode::Unsupported,
+                "this build has no data folder, so an index can't be kept".to_string(),
+            )
+            .with_hint("search the file directly: crispr_offtargets with `file`")
+        })
+}
+
+/// The name of the index file for one source and nuclease: stable, so building it again
+/// replaces it, and derived from the key so no path of the user's is used as a file name.
+fn index_file(built_from: &str, nuclease: &str, spacer_len: usize) -> String {
+    let key = format!("{built_from}\n{nuclease}\n{spacer_len}");
+    let digest = crate::experiment::fingerprint(key.as_bytes());
+    format!(
+        "{INDEX_DIR}/{}.ssidx",
+        digest.trim_start_matches("fnv1a64:")
+    )
+}
+
+/// The catalogue as it stands. A missing one is empty; a damaged one is logged and treated as
+/// empty rather than stopping the command.
+fn catalogue(s: &Session) -> Vec<IndexEntry> {
+    let Ok(dir) = data_dir(s) else {
+        return Vec::new();
+    };
+    let path = format!("{dir}/{INDEX_CATALOGUE}");
+    if !s.platform().exists(&path) {
+        return Vec::new();
+    }
+    // A catalogue that can't be read is treated as empty: every command that uses it either
+    // rewrites it or falls back to scanning, and neither needs it to be there.
+    s.platform()
+        .read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<IndexEntry>>(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_catalogue(s: &Session, entries: &[IndexEntry]) -> Result<(), CmdError> {
+    let dir = data_dir(s)?;
+    let folder = format!("{dir}/{INDEX_DIR}");
+    if !s.platform().exists(&folder) {
+        // A data folder that exists but has no index folder yet is the normal first run.
+        let _ = s.platform().create_dir(&folder);
+    }
+    let path = format!("{dir}/{INDEX_CATALOGUE}");
+    let bytes = serde_json::to_vec_pretty(entries)
+        .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
+    s.platform()
+        .write(&path, &bytes)
+        .map_err(|e| CmdError::new(ErrorCode::Io, format!("cannot write {path}: {e}")))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IndexBuildParams {
+    /// The FASTA or GenBank file to index.
+    file: String,
+    /// Which nuclease (default SpCas9): its PAM decides which sites exist.
+    nuclease: Option<String>,
+    /// Spacer length to index at (default the nuclease's own).
+    spacer_len: Option<usize>,
+    /// Build it again even if the one on disk is current.
+    #[serde(default)]
+    force: bool,
+}
+
+fn index_build(s: &mut Session, p: IndexBuildParams) -> Result<Value, CmdError> {
+    use snappiesnap_bio::crispr::index::{BuildOptions, GuideIndex};
+    let n = pick(p.nuclease.as_deref())?.clone();
+    let dir = data_dir(s)?;
+    let bytes = s
+        .platform()
+        .read(&p.file)
+        .map_err(|e| CmdError::new(ErrorCode::Io, format!("cannot read {}: {e}", p.file)))?;
+    let fingerprint = crate::experiment::fingerprint(&bytes);
+    let spacer_len = p.spacer_len.unwrap_or(n.default_spacer);
+    let file = index_file(&p.file, &n.name, spacer_len);
+    let mut entries = catalogue(s);
+    // Already built from these very bytes: nothing to do unless the caller insists.
+    if !p.force
+        && let Some(e) = entries.iter().find(|e| {
+            e.file == file
+                && e.fingerprint == fingerprint
+                && s.platform().exists(&format!("{dir}/{}", e.file))
+        })
+    {
+        return Ok(json!({
+            "built": false,
+            "reason": "an index of this file, for this nuclease and spacer length, is already current",
+            "index": entry_json(s, e, &dir),
+        }));
+    }
+    let molecules = records_from(&p.file, &bytes)?;
+    let targets: Vec<offtarget::Target<'_>> = molecules
+        .iter()
+        .map(|(name, m)| offtarget::Target {
+            name: name.as_str(),
+            molecule: m,
+        })
+        .collect();
+    let built_on = s
+        .platform()
+        .today()
+        .map(|(y, m, d)| format!("{y:04}-{m:02}-{d:02}"))
+        .unwrap_or_default();
+    let index = GuideIndex::build(
+        &targets,
+        &n,
+        &BuildOptions {
+            spacer_len: Some(spacer_len),
+            built_from: p.file.clone(),
+            fingerprint: fingerprint.clone(),
+            built_on: built_on.clone(),
+        },
+    )
+    .map_err(fail)?;
+    let summary = index.summary();
+    let folder = format!("{dir}/{INDEX_DIR}");
+    if !s.platform().exists(&folder) {
+        let _ = s.platform().create_dir(&folder);
+    }
+    let path = format!("{dir}/{file}");
+    s.platform()
+        .write(&path, &index.to_bytes())
+        .map_err(|e| CmdError::new(ErrorCode::Io, format!("cannot write {path}: {e}")))?;
+    let entry = IndexEntry {
+        file: file.clone(),
+        built_from: p.file.clone(),
+        nuclease: n.name.clone(),
+        spacer_len,
+        fingerprint,
+        built_on,
+        sources: summary.sources,
+        bases: summary.bases,
+        sites: summary.sites,
+        skipped_ambiguous: summary.skipped_ambiguous,
+        truncated: summary.truncated,
+    };
+    entries.retain(|e| e.file != file);
+    entries.insert(0, entry.clone());
+    entries.truncate(MAX_INDEXES);
+    save_catalogue(s, &entries)?;
+    // The index just written is the one a search will want next.
+    s.keep_guide_index(
+        format!("{path}\n{}", entry.fingerprint),
+        std::sync::Arc::new(index),
+    );
+    let mut notes = vec![format!(
+        "built from {} on {}: searches of that file now go through the index, and fall back to \
+         a direct scan if it changes",
+        entry.built_from,
+        match entry.built_on.is_empty() {
+            true => "an unrecorded date",
+            false => entry.built_on.as_str(),
+        }
+    )];
+    if summary.truncated {
+        notes.push(format!(
+            "the index stopped at {} sites: part of the file is not in it, and a direct scan is \
+             the honest way to search that file",
+            snappiesnap_bio::crispr::index::MAX_SITES
+        ));
+    }
+    if summary.skipped_ambiguous > 0 {
+        notes.push(format!(
+            "{} sites were left out: the sequence or the PAM there has ambiguity codes or gaps",
+            summary.skipped_ambiguous
+        ));
+    }
+    Ok(json!({
+        "built": true,
+        "index": entry_json(s, &entry, &dir),
+        "notes": notes,
+    }))
+}
+
+fn entry_json(s: &Session, e: &IndexEntry, dir: &str) -> Value {
+    json!({
+        "built_from": e.built_from,
+        "nuclease": e.nuclease,
+        "spacer_len": e.spacer_len,
+        "built_on": e.built_on,
+        "sources": e.sources,
+        "bases": e.bases,
+        "sites": e.sites,
+        "skipped_ambiguous": e.skipped_ambiguous,
+        "truncated": e.truncated,
+        "file": format!("{dir}/{}", e.file),
+        "source_present": s.platform().exists(&e.built_from),
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoParams {}
+
+fn indexes(s: &Session, _p: NoParams) -> Result<Value, CmdError> {
+    let dir = data_dir(s)?;
+    let entries = catalogue(s);
+    let rows: Vec<Value> = entries
+        .iter()
+        .filter(|e| s.platform().exists(&format!("{dir}/{}", e.file)))
+        .map(|e| entry_json(s, e, &dir))
+        .collect();
+    Ok(json!({
+        "folder": format!("{dir}/{INDEX_DIR}"),
+        "indexes": rows,
+        "notes": [
+            "an index is built from a file you already have: nothing here was downloaded",
+            "a search uses an index only while the file it was built from is unchanged; after \
+             that it scans the file and says so",
+        ],
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IndexRemoveParams {
+    /// The file the index was built from.
+    file: String,
+    /// Which nuclease's index, when there are several for that file.
+    nuclease: Option<String>,
+    /// The spacer length, when there are several.
+    spacer_len: Option<usize>,
+}
+
+fn index_remove(s: &mut Session, p: IndexRemoveParams) -> Result<Value, CmdError> {
+    let dir = data_dir(s)?;
+    let mut entries = catalogue(s);
+    let wanted: Vec<IndexEntry> = entries
+        .iter()
+        .filter(|e| e.built_from == p.file)
+        .filter(|e| p.nuclease.as_deref().is_none_or(|n| n == e.nuclease))
+        .filter(|e| p.spacer_len.is_none_or(|l| l == e.spacer_len))
+        .cloned()
+        .collect();
+    if wanted.is_empty() {
+        return Err(CmdError::new(
+            ErrorCode::NotFound,
+            format!("no guide index built from {}", p.file),
+        )
+        .with_hint("`crispr_indexes` lists the indexes there are"));
+    }
+    let mut removed = Vec::new();
+    for e in &wanted {
+        let path = format!("{dir}/{}", e.file);
+        // A file already gone is not an error: the catalogue row goes either way.
+        if s.platform().exists(&path) {
+            s.platform().remove(&path).map_err(|err| {
+                CmdError::new(ErrorCode::Io, format!("cannot delete {path}: {err}"))
+            })?;
+        }
+        removed.push(json!({"built_from": e.built_from, "nuclease": e.nuclease, "file": path}));
+    }
+    entries.retain(|e| !wanted.iter().any(|w| w.file == e.file));
+    save_catalogue(s, &entries)?;
+    Ok(json!({"removed": removed, "left": entries.len()}))
+}
+
+/// The index to search `file` with, if there is a current one for this nuclease and spacer
+/// length. `Err` says why there isn't, for the note the report carries.
+fn index_for(
+    s: &Session,
+    file: &str,
+    n: &Nuclease,
+    spacer_len: usize,
+) -> Result<std::sync::Arc<snappiesnap_bio::crispr::GuideIndex>, String> {
+    use snappiesnap_bio::crispr::index::GuideIndex;
+    let dir = data_dir(s).map_err(|e| e.message)?;
+    let entry = catalogue(s)
+        .into_iter()
+        .find(|e| e.built_from == file && e.nuclease == n.name && e.spacer_len == spacer_len)
+        .ok_or_else(|| {
+            format!(
+                "no index of {file} for {} at {spacer_len} bases: crispr_index_build makes one",
+                n.name
+            )
+        })?;
+    let path = format!("{dir}/{}", entry.file);
+    // The file itself decides: an index built from other bytes is not used, however recent.
+    let bytes = s
+        .platform()
+        .read(file)
+        .map_err(|e| format!("cannot read {file} to check the index against it: {e}"))?;
+    let fingerprint = crate::experiment::fingerprint(&bytes);
+    if fingerprint != entry.fingerprint {
+        return Err(format!(
+            "{file} has changed since its index was built, so the file itself was searched: \
+             crispr_index_build builds it again"
+        ));
+    }
+    let key = format!("{path}\n{fingerprint}");
+    if let Some(held) = s.cached_guide_index(&key) {
+        return Ok(held);
+    }
+    let bytes = s
+        .platform()
+        .read(&path)
+        .map_err(|e| format!("cannot read the index {path}: {e}"))?;
+    let index = GuideIndex::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    if index.fingerprint() != fingerprint {
+        return Err(format!(
+            "the index {path} was built from other bytes than {file} holds now: the file itself \
+             was searched"
+        ));
+    }
+    let index = std::sync::Arc::new(index);
+    s.keep_guide_index(key, std::sync::Arc::clone(&index));
+    Ok(index)
+}
+
 /// Most records taken from one file as search space, so a huge multi-FASTA can't exhaust
 /// memory before the byte cap in [`snappiesnap_bio::crispr::offtarget::MAX_SPACE`] bites.
 const MAX_RECORDS: usize = 10_000;
@@ -881,6 +1258,10 @@ struct OffTargetParams {
     /// A FASTA or GenBank file to search: a genome, a transcriptome, a vector set. Every
     /// record in it is searched under its own name.
     file: Option<String>,
+    /// Whether to search through a guide index of `file` (see crispr_index_build). Left out:
+    /// one is used when the search is of that file alone and the index is current. `true`
+    /// requires one and fails if there is none; `false` always scans the file.
+    index: Option<bool>,
 }
 
 /// The molecules a request wants searched, each under the name the report will show.
@@ -919,8 +1300,14 @@ fn records(s: &Session, path: &str) -> Result<Vec<(String, Molecule)>, CmdError>
         .platform()
         .read(path)
         .map_err(|e| CmdError::new(ErrorCode::Io, format!("cannot read {path}: {e}")))?;
-    if snappiesnap_io::Format::detect(path, &bytes) == Some(snappiesnap_io::Format::Fasta) {
-        let file = snappiesnap_formats::fasta::FastaFile::parse(&bytes)
+    records_from(path, &bytes)
+}
+
+/// The same, for a file already read: building an index needs the bytes anyway, to fingerprint
+/// them.
+fn records_from(path: &str, bytes: &[u8]) -> Result<Vec<(String, Molecule)>, CmdError> {
+    if snappiesnap_io::Format::detect(path, bytes) == Some(snappiesnap_io::Format::Fasta) {
+        let file = snappiesnap_formats::fasta::FastaFile::parse(bytes)
             .map_err(|e| CmdError::new(ErrorCode::InvalidInput, e.to_string()))?;
         let mut out = Vec::new();
         for (i, r) in file.records.iter().take(MAX_RECORDS).enumerate() {
@@ -949,7 +1336,7 @@ fn records(s: &Session, path: &str) -> Result<Vec<(String, Molecule)>, CmdError>
         }
         return Ok(out);
     }
-    let m = snappiesnap_io::import(path, &bytes)?.molecule;
+    let m = snappiesnap_io::import(path, bytes)?.molecule;
     Ok(vec![(m.name().to_string(), m)])
 }
 
@@ -982,19 +1369,49 @@ fn offtargets(s: &Session, p: OffTargetParams) -> Result<Value, CmdError> {
             .with_hint("crispr_guides designs guides; crispr_add_guide keeps one"));
         }
     };
-    let molecules = space(s, &p)?;
-    let targets: Vec<offtarget::Target<'_>> = molecules
-        .iter()
-        .map(|(name, m)| offtarget::Target {
-            name: name.as_str(),
-            molecule: m,
-        })
-        .collect();
     let params = offtarget::Params {
         max_mismatches: p.max_mismatches.unwrap_or(offtarget::DEFAULT_MISMATCHES),
         max_hits: p.max_hits.unwrap_or(offtarget::DEFAULT_HITS),
     };
-    let report = offtarget::search(&name, &spacer, n, &targets, &params).map_err(fail)?;
+    // An index covers one file, so it is only the answer when that file is the whole space.
+    let only_file = p.documents.is_empty() && !p.all_open;
+    let wanted = p.index.unwrap_or(true);
+    let mut why: Option<String> = None;
+    let mut report = None;
+    match (p.file.as_deref(), only_file, wanted) {
+        (Some(file), true, true) => match index_for(s, file, n, spacer.len()) {
+            Ok(index) => report = Some(index.search(&name, &spacer, n, &params).map_err(fail)?),
+            Err(e) if p.index == Some(true) => {
+                return Err(CmdError::new(ErrorCode::NotFound, e)
+                    .with_hint("crispr_index_build builds one, or leave `index` out to scan"));
+            }
+            Err(e) => why = Some(e),
+        },
+        (_, _, _) if p.index == Some(true) => {
+            return Err(CmdError::invalid_params(
+                "an index covers one file: give `file` on its own to search through one",
+            ));
+        }
+        _ => {}
+    }
+    let report = match report {
+        Some(r) => r,
+        None => {
+            let molecules = space(s, &p)?;
+            let targets: Vec<offtarget::Target<'_>> = molecules
+                .iter()
+                .map(|(name, m)| offtarget::Target {
+                    name: name.as_str(),
+                    molecule: m,
+                })
+                .collect();
+            let mut r = offtarget::search(&name, &spacer, n, &targets, &params).map_err(fail)?;
+            if let Some(e) = why {
+                r.notes.push(e);
+            }
+            r
+        }
+    };
     let mut value = serde_json::to_value(&report)
         .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
     if let Some(o) = value.as_object_mut() {

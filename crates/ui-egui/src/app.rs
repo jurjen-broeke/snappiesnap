@@ -3607,6 +3607,29 @@ impl App {
                     .map_err(|e| e.message);
                 self.crispr.set_deletions(answer);
             }
+            Some(CrisprAction::PickOffTargetFile) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Sequence file",
+                        &["fa", "fasta", "fna", "gb", "gbk", "genbank"],
+                    )
+                    .set_title("Choose a file to search for off-targets")
+                    .pick_file()
+                {
+                    self.crispr.ot_file = path.to_string_lossy().into_owned();
+                }
+            }
+            Some(CrisprAction::BuildIndex(params)) => {
+                // Building reads the whole file, so what it found is reported where the
+                // button is, not only in the log.
+                let answer = self
+                    .session
+                    .execute("crispr_index_build", params)
+                    .map_err(|e| e.message);
+                self.crispr.index_result =
+                    Some(answer.map(|v| crate::crispr_view::index_message(&v)));
+            }
             Some(CrisprAction::OffTargets(params)) => {
                 let answer = self
                     .session

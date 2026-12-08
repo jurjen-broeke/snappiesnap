@@ -14,6 +14,7 @@
 pub mod base_edit;
 pub mod edit;
 pub mod guide;
+pub mod index;
 pub mod mmej;
 pub mod nuclease;
 pub mod offtarget;
@@ -25,6 +26,7 @@ pub use guide::{
     Candidate, FEATURE_KIND, NAME_PREFIX, Oligos, Options, OrderFormat, Report, candidates, order,
     suggested_name,
 };
+pub use index::GuideIndex;
 pub use mmej::patterns;
 pub use nuclease::{
     Chemistry, CutGeometry, CutSite, NickedStrand, Nuclease, NucleaseError, Overhang, PamSide,

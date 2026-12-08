@@ -396,24 +396,35 @@ pub fn search(
     })
 }
 
-/// Walk one molecule, adding every site within `max_mismatches` of the spacer.
-#[allow(clippy::too_many_arguments)]
-fn scan(
-    t: &Target<'_>,
+/// One place the nuclease's PAM occurs, with the protospacer beside it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Site {
+    /// The protospacer in top-strand coordinates; wraps on a circular molecule.
+    pub range: Range,
+    /// Where it starts in top-strand coordinates, which is where reading begins for a
+    /// forward-strand site and where it ends for a reverse-strand one.
+    pub start: usize,
+    pub pam_range: Range,
+    pub strand: Strand,
+}
+
+/// Call `f` for every place `n`'s PAM occurs in `m`, on either strand, with the protospacer of
+/// `spacer_len` bases beside it. Stops when `f` says to.
+///
+/// This is the one place PAM sites are enumerated: the direct scan and
+/// [`crate::crispr::index`] both walk a molecule through it, so an index can never find a
+/// different set of sites from a scan of the same sequence.
+pub(super) fn walk_sites(
+    m: &Molecule,
     n: &Nuclease,
-    wanted: &[u8],
     spacer_len: usize,
-    max_mismatches: usize,
-    hits: &mut Vec<OffTarget>,
-    by_mismatches: &mut [usize],
-    skipped_ambiguous: &mut usize,
-) -> Result<(), CrisprError> {
-    let m = t.molecule;
+    mut f: impl FnMut(Site) -> bool,
+) {
     let len = m.len();
     let pam = n.pam.as_bytes();
     let pam_len = pam.len();
     if len < spacer_len.saturating_add(pam_len) {
-        return Ok(());
+        return;
     }
     let circular = m.topology() == Topology::Circular;
     let seq = m.seq().as_bytes();
@@ -427,7 +438,6 @@ fn scan(
     } else {
         len.saturating_sub(pam_len).saturating_add(1)
     };
-
     for start in 0..starts {
         for strand in [Strand::Forward, Strand::Reverse] {
             let pattern = if strand == Strand::Forward {
@@ -463,107 +473,196 @@ fn scan(
                     continue;
                 }
             };
-            let Some(protospacer) = span(proto_start, spacer_len, len, circular) else {
+            let (Some(range), Some(pam_range)) = (
+                span(proto_start, spacer_len, len, circular),
+                span(start, pam_len, len, circular),
+            ) else {
                 continue;
             };
-            // Compare without allocating: a 5 Mb space has over a million PAM sites, and all
-            // but a handful are thrown away.
-            let mut mismatches = 0usize;
-            let mut positions: Vec<usize> = Vec::new();
-            let mut ambiguous = false;
-            for i in 0..spacer_len {
-                // Position i of the spacer, 5'->3', in top-strand coordinates.
-                let idx = if strand == Strand::Forward {
-                    proto_start + i
-                } else {
-                    proto_start + spacer_len - 1 - i
-                };
-                let Some(b) = at(idx) else {
-                    ambiguous = true;
-                    break;
-                };
-                if !is_acgt(b) {
-                    ambiguous = true;
+            if !f(Site {
+                range,
+                start: proto_start,
+                pam_range,
+                strand,
+            }) {
+                return;
+            }
+        }
+    }
+}
+
+/// The base of a protospacer at position `i` of the spacer, 5'->3' on its own strand, as a
+/// base set; `None` where the sequence runs out.
+pub(super) fn proto_base(
+    seq: &[u8],
+    len: usize,
+    circular: bool,
+    site: &Site,
+    spacer_len: usize,
+    i: usize,
+) -> Option<u8> {
+    let idx = if site.strand == Strand::Forward {
+        site.start.checked_add(i)?
+    } else {
+        site.start
+            .checked_add(spacer_len.checked_sub(1)?)?
+            .checked_sub(i)?
+    };
+    let b = seq
+        .get(if circular { idx % len.max(1) } else { idx })
+        .copied()?;
+    if !is_acgt(b) {
+        return None;
+    }
+    Some(if site.strand == Strand::Forward {
+        bases(b)
+    } else {
+        complement(b)
+    })
+}
+
+/// Build the hit for a site that matched, with the numbers that depend on no dataset
+/// (mismatch count and positions) and the MIT/Hsu score where the published weights apply.
+///
+/// `in_features` is empty for a search through an index, which keeps no features.
+pub(super) struct Found<'a> {
+    pub source: &'a str,
+    /// The protospacer as read on its own strand, 5'->3'.
+    pub protospacer: Vec<u8>,
+    /// The PAM beside it, on the same strand.
+    pub pam: Vec<u8>,
+    /// Which positions differ, 1-based from the 5' end of the spacer.
+    pub positions: Vec<usize>,
+    pub in_features: Vec<String>,
+}
+
+pub(super) fn assemble(site: &Site, n: &Nuclease, spacer_len: usize, f: Found<'_>) -> OffTarget {
+    let Found {
+        source,
+        protospacer: proto_text,
+        pam: pam_text,
+        positions,
+        in_features,
+    } = f;
+    // Counted out from the PAM: for a 3' PAM the last base of the spacer is nearest it, for a
+    // 5' PAM the first is.
+    let from_pam: Vec<usize> = positions
+        .iter()
+        .map(|&p| match n.pam_side {
+            PamSide::ThreePrime => spacer_len.saturating_sub(p).saturating_add(1),
+            PamSide::FivePrime => p,
+        })
+        .collect();
+    let in_seed = from_pam.iter().any(|&d| d <= SEED);
+    let score = if n.pam_side == PamSide::ThreePrime && spacer_len == HSU_LEN {
+        mit_hit_score(&positions)
+    } else {
+        None
+    };
+    OffTarget {
+        locus: Locus {
+            source: source.to_string(),
+            range: site.range,
+            strand: site.strand,
+        },
+        protospacer: String::from_utf8_lossy(&proto_text).to_ascii_uppercase(),
+        pam: String::from_utf8_lossy(&pam_text).to_ascii_uppercase(),
+        mismatches: positions.len(),
+        positions,
+        from_pam,
+        in_seed,
+        score,
+        in_features,
+        exact: false,
+    }
+}
+
+/// Walk one molecule, adding every site within `max_mismatches` of the spacer.
+#[allow(clippy::too_many_arguments)]
+fn scan(
+    t: &Target<'_>,
+    n: &Nuclease,
+    wanted: &[u8],
+    spacer_len: usize,
+    max_mismatches: usize,
+    hits: &mut Vec<OffTarget>,
+    by_mismatches: &mut [usize],
+    skipped_ambiguous: &mut usize,
+) -> Result<(), CrisprError> {
+    let m = t.molecule;
+    let len = m.len();
+    let circular = m.topology() == Topology::Circular;
+    let seq = m.seq().as_bytes();
+    let mut failed: Option<CrisprError> = None;
+    walk_sites(m, n, spacer_len, |site| {
+        // Compare without allocating: a 5 Mb space has over a million PAM sites, and all but a
+        // handful are thrown away.
+        let mut positions: Vec<usize> = Vec::new();
+        let mut ambiguous = false;
+        for i in 0..spacer_len {
+            let Some(got) = proto_base(seq, len, circular, &site, spacer_len, i) else {
+                ambiguous = true;
+                break;
+            };
+            if wanted.get(i).is_some_and(|&w| w & got == 0) {
+                positions.push(i + 1);
+                if positions.len() > max_mismatches {
                     break;
                 }
-                let got = if strand == Strand::Forward {
-                    bases(b)
-                } else {
-                    complement(b)
-                };
-                if wanted.get(i).is_some_and(|&w| w & got == 0) {
-                    mismatches += 1;
-                    if mismatches > max_mismatches {
-                        break;
-                    }
-                    positions.push(i + 1);
-                }
             }
-            if ambiguous {
-                *skipped_ambiguous += 1;
-                continue;
+        }
+        if ambiguous {
+            *skipped_ambiguous += 1;
+            return true;
+        }
+        if positions.len() > max_mismatches {
+            return true;
+        }
+        if hits.len() >= MAX_HITS {
+            return false;
+        }
+        let read = |r: Range| -> Result<Vec<u8>, CrisprError> {
+            let bytes = m.seq().slice(r, m.topology())?;
+            // Only Forward and Reverse are ever walked; anything else reads as written.
+            Ok(match site.strand {
+                Strand::Reverse => revcomp(&bytes),
+                _ => bytes,
+            })
+        };
+        let (proto_text, pam_text) = match (read(site.range), read(site.pam_range)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                failed = Some(e);
+                return false;
             }
-            if mismatches > max_mismatches {
-                continue;
-            }
-            if hits.len() >= MAX_HITS {
-                return Ok(());
-            }
-            let Some(pam_range) = span(start, pam_len, len, circular) else {
-                continue;
-            };
-            let top = m.seq().slice(protospacer, m.topology())?;
-            let proto_text = if strand == Strand::Forward {
-                top
-            } else {
-                revcomp(&top)
-            };
-            let pam_bytes = m.seq().slice(pam_range, m.topology())?;
-            let pam_text = if strand == Strand::Forward {
-                pam_bytes
-            } else {
-                revcomp(&pam_bytes)
-            };
-            // Counted out from the PAM: for a 3' PAM the last base of the spacer is nearest
-            // it, for a 5' PAM the first is.
-            let from_pam: Vec<usize> = positions
-                .iter()
-                .map(|&p| match n.pam_side {
-                    PamSide::ThreePrime => spacer_len.saturating_sub(p).saturating_add(1),
-                    PamSide::FivePrime => p,
-                })
-                .collect();
-            let in_seed = from_pam.iter().any(|&d| d <= SEED);
-            let score = if n.pam_side == PamSide::ThreePrime && spacer_len == HSU_LEN {
-                mit_hit_score(&positions)
-            } else {
-                None
-            };
-            if let Some(c) = by_mismatches.get_mut(mismatches) {
-                *c += 1;
-            }
-            hits.push(OffTarget {
-                locus: Locus {
-                    source: t.name.to_string(),
-                    range: protospacer,
-                    strand,
-                },
-                protospacer: String::from_utf8_lossy(&proto_text).to_ascii_uppercase(),
-                pam: String::from_utf8_lossy(&pam_text).to_ascii_uppercase(),
-                mismatches,
+        };
+        let mismatches = positions.len();
+        if let Some(c) = by_mismatches.get_mut(mismatches) {
+            *c += 1;
+        }
+        let mut hit = assemble(
+            &site,
+            n,
+            spacer_len,
+            Found {
+                source: t.name,
+                protospacer: proto_text,
+                pam: pam_text,
                 positions,
-                from_pam,
-                in_seed,
-                score,
-                in_features: overlapping(m, protospacer)
+                in_features: overlapping(m, site.range)
                     .into_iter()
                     .map(str::to_string)
                     .collect(),
-                exact: mismatches == 0,
-            });
-        }
+            },
+        );
+        hit.exact = mismatches == 0;
+        hits.push(hit);
+        true
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Names of every molecule a report searched, without repeats, for a one-line summary.

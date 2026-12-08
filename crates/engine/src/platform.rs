@@ -34,6 +34,15 @@ pub trait Platform: Send + Sync {
         ))
     }
 
+    /// Delete a file. A path that isn't there is an error, as it is for `read`.
+    fn remove(&self, path: &str) -> io::Result<()> {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform can't delete files",
+        ))
+    }
+
     /// Create a folder (its parent must exist).
     fn create_dir(&self, path: &str) -> io::Result<()> {
         let _ = path;
@@ -167,6 +176,10 @@ impl Platform for NativeFs {
             ));
         }
         std::fs::rename(from, to)
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        std::fs::remove_file(path)
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {
@@ -320,6 +333,15 @@ impl Platform for MemoryFs {
             }
         }
         Ok(())
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path)
+            .map(|_| ())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path}: not found")))
     }
 
     /// Folders exist through their contents, so an empty folder holds a hidden marker.

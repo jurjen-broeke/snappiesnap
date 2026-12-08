@@ -37,6 +37,9 @@ impl Platform for ScenarioFs {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         NativeFs.rename(from, to)
     }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        NativeFs.remove(path)
+    }
     fn create_dir(&self, path: &str) -> io::Result<()> {
         NativeFs.create_dir(path)
     }

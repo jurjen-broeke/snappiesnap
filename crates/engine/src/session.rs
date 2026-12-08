@@ -1,7 +1,7 @@
 //! The session: open document, undo/redo, log, and the guarded command runner.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 use snappiesnap_doc::{Detached, Molecule, Range, Seq, SeqDelta};
@@ -110,6 +110,10 @@ pub struct JournalEntry {
     pub params: Value,
 }
 
+/// A guide index held in memory, under the key it was loaded for (its file's path and the
+/// fingerprint of the sequences it was built from).
+type HeldIndex = (String, Arc<snappiesnap_bio::crispr::GuideIndex>);
+
 /// Cloning is cheap apart from the document and its undo history: the command registry is
 /// shared.
 #[derive(Clone)]
@@ -135,6 +139,11 @@ pub struct Session {
     primer_binding: snappiesnap_bio::primers::BindingPrefs,
     /// Changes whenever the document or the enzymes may have changed (see [`Session::revision`]).
     revision: u64,
+    /// The guide index last read from disk, so searching one genome with guide after guide
+    /// reads it once. Keyed by the index file's path and the fingerprint of the sequences it
+    /// was built from, so a rebuilt index is never served from here. Shared by clones of the
+    /// session: it caches the contents of a file, which is the same whoever asks.
+    guide_index: Arc<Mutex<Option<HeldIndex>>>,
 }
 
 impl Default for Session {
@@ -167,6 +176,7 @@ impl Session {
             enzymes: Arc::new(EnzymeDb::default()),
             primer_binding: Default::default(),
             revision: 0,
+            guide_index: Arc::new(Mutex::new(None)),
         };
         for p in problems {
             session.log.push(Level::Error, "registry", p);
@@ -302,6 +312,31 @@ impl Session {
 
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The guide index kept for `key` (its file path and the fingerprint it was built from),
+    /// if that is the one last read.
+    pub fn cached_guide_index(
+        &self,
+        key: &str,
+    ) -> Option<Arc<snappiesnap_bio::crispr::GuideIndex>> {
+        let held = self
+            .guide_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        held.as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, i)| Arc::clone(i))
+    }
+
+    /// Keep a guide index for `key`, in place of whatever was there. One at a time: these are
+    /// large, and a search works through one genome at a time.
+    pub fn keep_guide_index(&self, key: String, index: Arc<snappiesnap_bio::crispr::GuideIndex>) {
+        let mut held = self
+            .guide_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *held = Some((key, index));
     }
 
     /// Path of the cached REBASE download, if the platform has a data folder.

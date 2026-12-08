@@ -143,6 +143,14 @@ fn states() -> Vec<(&'static str, Session)> {
             .unwrap();
             with(m)
         }),
+        ("guide index", {
+            // A guide index already built from a file, so the index commands have one to
+            // list, use and delete.
+            let mut s = common::session();
+            s.execute("crispr_index_build", json!({"file": "insert.fa"}))
+                .unwrap();
+            s
+        }),
         ("two tabs", {
             // Two documents open, for commands that take another tab by its id.
             let mut s = with(mol("ACGTACGTAAAACCCCTTTT", Alphabet::Dna, Topology::Linear));
@@ -367,6 +375,7 @@ fn every_command_has_working_examples() {
                             | "matched reads"
                             | "two tabs"
                             | "crispr target"
+                            | "guide index"
                     )
                 })
                 .collect();

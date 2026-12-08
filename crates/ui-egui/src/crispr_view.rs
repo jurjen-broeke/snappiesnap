@@ -28,6 +28,10 @@ pub enum CrisprAction {
     Edit(Value),
     /// Search for off-targets: `crispr_offtargets` params.
     OffTargets(Value),
+    /// Choose the file to search (and index): opens the system's file picker.
+    PickOffTargetFile,
+    /// Build a guide index of that file: `crispr_index_build` params.
+    BuildIndex(Value),
     /// Predict the deletions end joining makes likely: `crispr_mmej` params.
     Deletions(Value),
     /// Preview or make a base edit: `crispr_base_edit` params.
@@ -262,6 +266,10 @@ pub struct CrisprState {
     pub ot_mismatches: usize,
     /// Search every open tab, not just this construct.
     pub ot_all_open: bool,
+    /// A FASTA or GenBank file to search as well: a genome, a transcriptome, a vector set.
+    pub ot_file: String,
+    /// What the last index build said.
+    pub index_result: Option<Result<String, String>>,
     /// What the last off-target search found.
     pub off_targets: Option<Result<OffTargets, String>>,
     /// The guide the end-joining prediction is for, by name.
@@ -319,6 +327,8 @@ impl Default for CrisprState {
             checking: None,
             ot_mismatches: 3,
             ot_all_open: false,
+            ot_file: String::new(),
+            index_result: None,
             off_targets: None,
             joining: None,
             min_microhomology: 3,
@@ -394,12 +404,22 @@ impl CrisprState {
 
     /// The `crispr_offtargets` params for the guide and space chosen.
     pub fn offtarget_params(&self) -> Value {
-        json!({
+        let mut p = json!({
             "guide": self.checking.clone().unwrap_or_default(),
             "nuclease": self.nuclease,
             "max_mismatches": self.ot_mismatches,
             "all_open": self.ot_all_open,
-        })
+        });
+        let file = self.ot_file.trim();
+        if let (false, Some(o)) = (file.is_empty(), p.as_object_mut()) {
+            o.insert("file".to_string(), json!(file));
+        }
+        p
+    }
+
+    /// The `crispr_index_build` params for the file and nuclease chosen.
+    pub fn index_params(&self) -> Value {
+        json!({"file": self.ot_file.trim(), "nuclease": self.nuclease})
     }
 
     /// Keep what `crispr_offtargets` answered.
@@ -1466,6 +1486,52 @@ pub fn show_deletions(
     action
 }
 
+/// What a `crispr_index_build` answer says, in one line for the panel.
+pub fn index_message(v: &Value) -> String {
+    let index = v.get("index").cloned().unwrap_or_default();
+    let number = |k: &str| index.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let built = v.get("built").and_then(Value::as_bool).unwrap_or(false);
+    let notes: Vec<String> = v
+        .get("notes")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sources = number("sources");
+    let head = format!(
+        "{}: {} sites over {sources} sequence{}, {} bases.",
+        match built {
+            true => "Indexed",
+            false => "Already indexed",
+        },
+        number("sites"),
+        match sources {
+            1 => "",
+            _ => "s",
+        },
+        number("bases"),
+    );
+    // The notes are written for an agent reading JSON; here they follow a full stop, so each
+    // one starts as a sentence.
+    let sentences: Vec<String> = notes
+        .iter()
+        .map(|n| {
+            let mut c = n.chars();
+            match c.next() {
+                Some(first) => format!("{}{}.", first.to_uppercase(), c.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    match sentences.is_empty() {
+        true => head,
+        false => format!("{head} {}", sentences.join(" ")),
+    }
+}
+
 /// The off-target block: which guide, how many mismatches, what space, and the hits.
 pub fn show_offtargets(
     ui: &mut Ui,
@@ -1519,14 +1585,56 @@ pub fn show_offtargets(
             action = Some(CrisprAction::OffTargets(state.offtarget_params()));
         }
     });
-    ui.label(
-        RichText::new(
-            "To search a genome, a transcriptome or a vector set, run crispr_offtargets with a \
-             `file`: every record in it is searched under its own name.",
+    ui.horizontal_wrapped(|ui| {
+        ui.label("and in file");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.ot_file)
+                .hint_text("a genome, a transcriptome, a vector set")
+                .desired_width(240.0),
         )
-        .small()
-        .color(t.text_muted),
-    );
+        .on_hover_text(
+            "A FASTA or GenBank file: every record in it is searched under its own name",
+        );
+        if ui.small_button("Choose\u{2026}").clicked() {
+            action = Some(CrisprAction::PickOffTargetFile);
+        }
+        let has_file = !state.ot_file.trim().is_empty();
+        if ui
+            .add_enabled(has_file, egui::Button::new("Build index"))
+            .on_hover_text(
+                "Index every place this nuclease could cut that file, once, so searching it \
+                 again skips the reading and the PAM-finding. The index finds exactly what a \
+                 scan finds; it is kept in the app's data folder and used by itself while the \
+                 file is unchanged",
+            )
+            .on_disabled_hover_text("Choose a file first")
+            .clicked()
+        {
+            action = Some(CrisprAction::BuildIndex(state.index_params()));
+        }
+    });
+    match &state.index_result {
+        Some(Ok(m)) => {
+            ui.add(egui::Label::new(RichText::new(m).small().color(t.text_muted)).wrap());
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).small().color(t.error)).wrap());
+        }
+        None => {}
+    }
+    if state.ot_all_open && !state.ot_file.trim().is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "With the open tabs in the space as well, the file is scanned rather than \
+                     read through its index: an index covers one file on its own.",
+                )
+                .small()
+                .color(t.text_muted),
+            )
+            .wrap(),
+        );
+    }
     match &state.off_targets {
         Some(Err(e)) => {
             ui.label(RichText::new(e).color(t.error));
@@ -2211,6 +2319,31 @@ mod tests {
             "{:?}",
             state.off_targets
         );
+        // And a real guide index of a file, so the block shows what one says.
+        {
+            use snappiesnap_engine::MemoryFs;
+            let mut y: u32 = 99;
+            let genome: String = (0..4_000)
+                .map(|_| {
+                    y = y.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    b"ACGT"[((y >> 16) % 4) as usize] as char
+                })
+                .collect();
+            let fasta = format!(">chr1\n{genome}\n");
+            let mut indexed = Session::new().with_platform(std::sync::Arc::new(
+                MemoryFs::new().with_file("genome.fa", fasta.into_bytes()),
+            ));
+            let answer = indexed
+                .execute("crispr_index_build", json!({"file": "genome.fa"}))
+                .map_err(|e| e.message);
+            let answer = answer.map(|v| index_message(&v));
+            assert!(
+                answer.as_ref().is_ok_and(|m| m.starts_with("Indexed:")),
+                "{answer:?}"
+            );
+            state.ot_file = "genome.fa".to_string();
+            state.index_result = Some(answer);
+        }
         state.joining = state.checking.clone();
         state.min_microhomology = 3;
         let answer = session

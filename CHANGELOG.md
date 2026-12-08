@@ -4,6 +4,15 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.55.0 (2026-12-08)
+
+### Added
+
+- **A guide index: search one genome again and again without reading it again.** Off-target searches against a FASTA or GenBank file spend most of their time reading the file and finding the PAMs, and that work is the same every time. Build Guide Index, beside the new file field in the CRISPR tab's off-target block, does it once; after that a search of that file goes through the index by itself. On a 5 Mb sequence a search drops from about 77 ms to about 0.5 ms, with the index built in under a tenth of a second and read back in a hundredth.
+- **It finds exactly what a scan finds.** Candidates are narrowed by the PAM-proximal seed but never required to match it: the search visits every seed within its mismatch budget, so an off-target with a mismatch in the seed — the one the usual trick silently loses — is found like any other. The report says it went through an index, what that index was built from and when.
+- **It knows when it is out of date.** An index is used only while the file it was built from is unchanged, byte for byte; after that the file is scanned and the report says why. Indexes are kept in the app's data folder, listed by Guide Indexes, and deleted by Delete Guide Index. Nothing is downloaded: the file is one you already have.
+- **Also available headless** as the `crispr_index_build`, `crispr_indexes` and `crispr_index_remove` commands, with `crispr_offtargets` taking `index` to require or refuse one.
+
 ## 0.54.0 (2026-12-08)
 
 ### Added
