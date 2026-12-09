@@ -191,6 +191,27 @@ pub fn session() -> Session {
                 snappiesnap_engine::enzymes::REBASE_URL,
                 WITHREFM.as_bytes().to_vec(),
             )
+            // The three answers a gene lookup asks for, at the addresses the engine builds.
+            .with_url(
+                &snappiesnap_engine::ncbi::search_url(
+                    &snappiesnap_engine::ncbi::term("STXBP1", "Homo sapiens"),
+                    snappiesnap_engine::ncbi::MAX_CANDIDATES,
+                ),
+                gene_search_answer(),
+            )
+            .with_url(
+                &snappiesnap_engine::ncbi::summary_url(&[GENE_UID.to_string()]),
+                gene_summary_answer(),
+            )
+            .with_url(
+                &snappiesnap_engine::ncbi::fetch_url(
+                    GENE_ACCESSION,
+                    GENE_REGION.0,
+                    GENE_REGION.1,
+                    false,
+                ),
+                gene_record(),
+            )
             // Two made-up vector records, as feature_library_download receives them.
             .with_url(
                 VECTORS_URL,
@@ -250,6 +271,69 @@ pub fn annotated(name: &str, seq: &str, feature: &str, start: usize, end: usize)
         ),
         1,
     )
+}
+
+/// A made-up gene at a made-up locus, so `gene_search` and `gene_open` can be exercised with
+/// no network: the three E-utilities answers SnappieSnap asks for, keyed by the very addresses
+/// `snappiesnap_engine::ncbi` builds, so a change to those addresses shows up here rather than
+/// silently going unanswered. The numbers are invented; nothing here came from NCBI.
+pub const GENE_UID: &str = "6812";
+/// The gene is 1000 bases at 1000..1999 of a 1-based accession, so the default 2000-base flanks
+/// clamp at the first base and the fetched region is 1..3999.
+pub const GENE_ACCESSION: &str = "NC_000009.12";
+pub const GENE_START: usize = 1_000;
+pub const GENE_STOP: usize = 1_999;
+pub const GENE_REGION: (usize, usize) = (1, 3_999);
+
+pub fn gene_search_answer() -> Vec<u8> {
+    format!("{{\"esearchresult\":{{\"count\":\"1\",\"idlist\":[\"{GENE_UID}\"]}}}}").into_bytes()
+}
+
+pub fn gene_summary_answer() -> Vec<u8> {
+    // NCBI's shape: 0-based chrstart and chrstop, and chrstart first along the gene's own
+    // direction, so a forward-strand gene has the smaller number first.
+    format!(
+        "{{\"result\":{{\"uids\":[\"{GENE_UID}\"],\"{GENE_UID}\":{{\
+           \"name\":\"STXBP1\",\
+           \"description\":\"syntaxin binding protein 1\",\
+           \"organism\":{{\"scientificname\":\"Homo sapiens\",\"commonname\":\"human\"}},\
+           \"maplocation\":\"9q34.11\",\
+           \"genomicinfo\":[{{\"chraccver\":\"{GENE_ACCESSION}\",\"chrstart\":{},\"chrstop\":{},\"exoncount\":3}}]\
+         }}}}}}",
+        GENE_START - 1,
+        GENE_STOP - 1,
+    )
+    .into_bytes()
+}
+
+/// The region as a GenBank record: a gene with one transcript of three exons and its protein,
+/// so the exons, the splice variant and the derived introns all have something to come from.
+pub fn gene_record() -> Vec<u8> {
+    // Deterministic filler, so the record is the same on every run.
+    let residues: String = (0..GENE_REGION.1)
+        .map(|i| match i % 4 {
+            0 => 'a',
+            1 => 'c',
+            2 => 'g',
+            _ => 't',
+        })
+        .collect();
+    let features = "FEATURES             Location/Qualifiers\n\
+         \x20    source          1..3999\n\
+         \x20                    /organism=\"Homo sapiens\"\n\
+         \x20    gene            1000..1999\n\
+         \x20                    /gene=\"STXBP1\"\n\
+         \x20    mRNA            join(1000..1100,1300..1500,1800..1999)\n\
+         \x20                    /gene=\"STXBP1\"\n\
+         \x20                    /product=\"syntaxin binding protein 1\"\n\
+         \x20                    /transcript_id=\"NM_003165.6\"\n\
+         \x20    CDS             join(1050..1100,1300..1500,1800..1900)\n\
+         \x20                    /gene=\"STXBP1\"\n\
+         \x20                    /protein_id=\"NP_003156.1\"\n";
+    genbank(GENE_ACCESSION, &residues)
+        .replacen("ORIGIN\n", &format!("{features}ORIGIN\n"), 1)
+        .replacen("circular", "linear  ", 1)
+        .into_bytes()
 }
 
 pub fn genbank(name: &str, seq: &str) -> String {

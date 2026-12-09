@@ -3072,3 +3072,122 @@ fn gateway_refuses_sites_that_cannot_recombine() {
         .unwrap_err();
     assert!(e.message.contains("attL"), "{}", e.message);
 }
+
+// --- a gene fetched from NCBI by name ---------------------------------------------------
+
+/// `gene_search` reports what a name matches, with the span and the size a fetch would take,
+/// and downloads no sequence. The answers are canned in `common` (nothing here reaches NCBI).
+#[test]
+fn gene_search_reports_the_locus_without_fetching_any_sequence() {
+    let mut s = common::session();
+    let v = run(&mut s, "gene_search", json!({"gene": "STXBP1"}));
+    assert_eq!(v["found"], json!(1));
+    assert_eq!(v["organism"], json!("Homo sapiens"));
+    let c = &v["candidates"][0];
+    assert_eq!(c["symbol"], json!("STXBP1"));
+    assert_eq!(c["uid"], json!(common::GENE_UID));
+    assert_eq!(c["accession"], json!(common::GENE_ACCESSION));
+    // NCBI's 0-based span, read as 1-based here.
+    assert_eq!(c["start"], json!(common::GENE_START));
+    assert_eq!(c["stop"], json!(common::GENE_STOP));
+    assert_eq!(c["strand"], json!("forward"));
+    assert_eq!(c["length"], json!(1_000));
+    assert_eq!(c["exons"], json!(3));
+    // The gene plus 2000 bases either side, clamped at the first base of the accession.
+    assert_eq!(c["would_fetch"], json!(3_999));
+    assert_eq!(c["too_long"], json!(false));
+    // Nothing was opened: searching is a query.
+    assert!(s.document().is_none());
+}
+
+/// `gene_open` opens the annotated region: NCBI's exons, transcripts and proteins, plus the
+/// introns SnappieSnap derives from the gaps between one transcript's exons.
+#[test]
+fn gene_open_brings_the_exons_the_splice_variant_and_derived_introns() {
+    let mut s = common::session();
+    let v = run(&mut s, "gene_open", json!({"gene": "STXBP1"}));
+    assert_eq!(v["name"], json!("STXBP1"));
+    assert_eq!(v["accession"], json!(common::GENE_ACCESSION));
+    assert_eq!(v["region"]["start"], json!(common::GENE_REGION.0));
+    assert_eq!(v["region"]["stop"], json!(common::GENE_REGION.1));
+    assert_eq!(v["length"], json!(3_999));
+    assert_eq!(v["transcripts"], json!(1));
+    assert_eq!(v["exons"], json!(3));
+    // Three exons leave two gaps.
+    assert_eq!(v["introns"], json!(2));
+
+    let doc = s.document().expect("the gene is open");
+    assert_eq!(doc.molecule.name(), "STXBP1");
+    // It came from the network, so there is no file to save back to and it counts as unsaved.
+    assert!(doc.path.is_none());
+    assert!(doc.dirty);
+    // Where it came from is kept with the document, not only in the reply.
+    let notes = &doc.molecule.notes().description;
+    assert!(notes.contains(common::GENE_ACCESSION), "{notes}");
+    assert!(notes.contains("fetched from NCBI"), "{notes}");
+
+    let introns: Vec<&snappiesnap_engine::doc::Feature> = doc
+        .molecule
+        .features()
+        .iter()
+        .filter(|f| f.kind == "intron")
+        .collect();
+    assert_eq!(introns.len(), 2);
+    // The gaps between join(1000..1100,1300..1500,1800..1999), in 0-based coordinates.
+    let first = introns[0];
+    assert_eq!(first.name, "NM_003165.6 intron 1");
+    assert_eq!(first.segments[0].range.start, 1_100);
+    assert_eq!(first.segments[0].range.end, 1_299);
+    assert_eq!(introns[1].name, "NM_003165.6 intron 2");
+    assert_eq!(introns[1].segments[0].range.start, 1_500);
+    assert_eq!(introns[1].segments[0].range.end, 1_799);
+    // A derived intron says so on itself: NCBI did not annotate it.
+    assert!(
+        first
+            .qualifiers
+            .iter()
+            .any(|q| q.name == "note" && q.values.iter().any(|x| x.contains("derived"))),
+        "{:?}",
+        first.qualifiers
+    );
+    // The transcript and its protein are the record's own annotation, and are still there.
+    assert!(
+        doc.molecule
+            .features()
+            .iter()
+            .any(|f| f.kind == "mRNA" && f.segments.len() == 3)
+    );
+    assert!(doc.molecule.features().iter().any(|f| f.kind == "CDS"));
+}
+
+/// Asking twice doesn't fetch twice, and `introns: "none"` leaves only what NCBI annotated.
+#[test]
+fn a_gene_already_open_is_said_to_be_open_and_introns_can_be_left_out() {
+    let mut s = common::session();
+    run(&mut s, "gene_open", json!({"gene": "STXBP1"}));
+    let again = run(&mut s, "gene_open", json!({"gene": "STXBP1"}));
+    assert_eq!(again["already_open"], json!(true));
+    assert_eq!(s.documents().len(), 1);
+
+    let v = run(
+        &mut s,
+        "gene_open",
+        json!({"gene": "STXBP1", "introns": "none", "again": true}),
+    );
+    assert_eq!(v["introns"], json!(0));
+    assert_eq!(v["exons"], json!(3), "the record's own exons are untouched");
+    let doc = s.document().expect("the second copy is open");
+    assert!(doc.molecule.features().iter().all(|f| f.kind != "intron"));
+}
+
+/// A name nothing answers to is a not-found with a hint, not an empty document.
+#[test]
+fn a_gene_that_isnt_there_is_refused_with_a_hint() {
+    let mut s = common::session();
+    assert_eq!(
+        code(&mut s, "gene_open", json!({"gene": "NOSUCHGENE"})),
+        ErrorCode::Io,
+        "no canned answer for that query: the request itself fails"
+    );
+    assert!(s.document().is_none());
+}

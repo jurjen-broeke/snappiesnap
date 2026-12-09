@@ -73,6 +73,15 @@ pub struct App {
     enzyme_view: crate::enzyme_view::EnzymeViewState,
     primer_design: crate::primer_design::DesignState,
     crispr: crate::crispr_view::CrisprState,
+    /// Fetching a gene from NCBI by name: a window of its own, not tied to a document, since
+    /// what it opens is a new one.
+    gene: crate::gene_view::GeneState,
+    /// The menu bar, built once from the command registry: a command that names a menu path is
+    /// in it, with the registry's own label, shortcut and description.
+    menu: Vec<crate::menu::Group>,
+    /// The dialog of a menu command that asks for its parameters, while it is open. Only menu
+    /// and toolbar invocation opens one; `engine.execute` never does (AGENTS.md).
+    dialog: Option<crate::command_dialog::CommandDialog>,
     gel_inputs: crate::gel_view::GelInputs,
     align: crate::align_view::AlignState,
     /// The sequence view's "Align with" pane: the last check and what drawing it needs.
@@ -172,6 +181,9 @@ impl App {
             enzyme_view: Default::default(),
             primer_design: Default::default(),
             crispr: Default::default(),
+            gene: Default::default(),
+            menu: Vec::new(),
+            dialog: None,
             gel_inputs: Default::default(),
             align: Default::default(),
             align_with: Default::default(),
@@ -214,6 +226,7 @@ impl App {
             #[cfg(target_arch = "wasm32")]
             web_unsaved: Default::default(),
         };
+        app.menu = crate::menu::build(app.session.registry());
         #[cfg(not(target_arch = "wasm32"))]
         if options.remember_settings
             && let Some(path) = crate::settings::default_path()
@@ -556,6 +569,40 @@ impl App {
             t.canvas = c;
         }
         t
+    }
+
+    /// The "Open a gene from NCBI" window, and what it asks the app to do.
+    ///
+    /// Both requests go over the network, so the window says it is waiting and the answer lands
+    /// where the user is looking rather than only in the log.
+    fn gene_window(&mut self, ctx: &egui::Context) {
+        use crate::gene_view::GeneAction;
+        if !self.gene.open {
+            return;
+        }
+        match crate::gene_view::window(ctx, &self.tokens, &mut self.gene) {
+            None => {}
+            Some(GeneAction::Search(params)) => {
+                let answer = self
+                    .session
+                    .execute("gene_search", params)
+                    .map_err(|e| e.to_string());
+                self.gene.set_found(answer);
+            }
+            Some(GeneAction::Open(params)) => {
+                let answer = self
+                    .session
+                    .execute("gene_open", params)
+                    .map_err(|e| e.to_string());
+                let ok = answer.is_ok();
+                self.gene.set_opened(answer);
+                if ok {
+                    // The gene is now the open document: show it, and follow it like any file.
+                    self.sidebar.refresh();
+                    self.state.view = View::Map;
+                }
+            }
+        }
     }
 
     /// The Preferences window, and what it asks the app to do.
@@ -1783,6 +1830,309 @@ impl App {
         }
     }
 
+    /// The menu bar, and what choosing an entry does.
+    ///
+    /// The bar itself is derived from the command registry (see [`crate::menu`]), so this only
+    /// has to say where each choice goes: to the panel or window that already drives it, to a
+    /// dialog for its parameters, or straight to the engine.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let t = self.tokens;
+        let in_experiment = self.state.active_experiment.is_some();
+        let ready = crate::menu::Ready {
+            has_document: self.session.document().is_some() && !in_experiment,
+            can_undo: self.session.can_undo(),
+            can_redo: self.session.can_redo(),
+        };
+        // Taken out and put back so the bar can be drawn while the app is borrowed mutably to
+        // act on the choice.
+        let groups = std::mem::take(&mut self.menu);
+        let chosen = crate::menu::show(ui, &t, &groups, ready);
+        self.menu = groups;
+        if let Some(choice) = chosen {
+            let ctx = ui.ctx().clone();
+            self.choose(&ctx, choice);
+        }
+    }
+
+    /// Act on one menu choice.
+    fn choose(&mut self, ctx: &egui::Context, choice: crate::menu::Choice) {
+        use crate::menu::{Choice, UiChoice};
+        match choice {
+            Choice::Command(id) => self.menu_command(ctx, &id),
+            Choice::Ui(UiChoice::Show(view)) => {
+                self.state.view = view;
+                self.state.active_experiment = None;
+            }
+            Choice::Ui(UiChoice::Experiment(kind)) => self.start_experiment(kind),
+            Choice::Ui(UiChoice::OpenExperiment) => self.pick_experiment(ctx),
+            Choice::Ui(UiChoice::Preferences) => self.state.preferences = true,
+            Choice::Ui(UiChoice::ToggleSidebar) => self.state.sidebar = !self.state.sidebar,
+            Choice::Ui(UiChoice::ToggleFeatures) => self.state.features = !self.state.features,
+            Choice::Ui(UiChoice::ToggleEnzymes) => self.state.enzymes = !self.state.enzymes,
+            Choice::Ui(UiChoice::TogglePrimers) => self.state.primers = !self.state.primers,
+            Choice::Ui(UiChoice::ToggleOrfs) => self.state.orfs = !self.state.orfs,
+            Choice::Ui(UiChoice::ToggleRuler) => self.state.ruler = !self.state.ruler,
+            Choice::Ui(UiChoice::TogglePositions) => self.state.positions = !self.state.positions,
+            Choice::Ui(UiChoice::GoTo) => {
+                self.show_sequence();
+                self.goto.open();
+            }
+            Choice::Ui(UiChoice::About) => self.state.about = true,
+            Choice::Ui(UiChoice::CheckForUpdates) => {
+                self.update_answer = None;
+                self.update_check = Some(crate::updates::start(self.platform_handle()));
+            }
+            Choice::Ui(UiChoice::Quit) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// A command chosen from a menu.
+    ///
+    /// Three outcomes, tried in this order: a command the app has a better home for goes there
+    /// ([`App::menu_intercept`]); a command that needs something typed asks for it in a dialog
+    /// built from its own parameter schema; anything else runs at once with its defaults.
+    /// Programmatic callers take none of these paths: `engine.execute` never opens a dialog.
+    fn menu_command(&mut self, ctx: &egui::Context, id: &str) {
+        if self.menu_intercept(ctx, id) {
+            return;
+        }
+        let dialog = match self.session.registry().get(id) {
+            Some(spec) if crate::menu::asks_for_params(spec) => {
+                crate::command_dialog::CommandDialog::new(
+                    spec.id,
+                    spec.label,
+                    spec.description,
+                    spec.params_schema(),
+                )
+            }
+            // No such command (which the bar's own tests rule out), or one that needs nothing:
+            // run it as it is and let the engine answer for it.
+            _ => None,
+        };
+        match dialog {
+            Some(mut dialog) => {
+                self.prefill(&mut dialog);
+                self.dialog = Some(dialog);
+            }
+            None => {
+                self.run(id, json!({}));
+            }
+        }
+    }
+
+    /// Put the selection into a dialog's `range` field, where it has one and the user has
+    /// selected something: a menu edit nearly always means "here".
+    fn prefill(&mut self, dialog: &mut crate::command_dialog::CommandDialog) {
+        let Some(range) = self.session.document().and_then(|d| d.selection) else {
+            return;
+        };
+        if range.start == range.end {
+            return;
+        }
+        let Ok(text) = serde_json::to_string(&range) else {
+            return;
+        };
+        for field in &mut dialog.fields {
+            if field.name == "range" && field.text.trim().is_empty() {
+                field.text = text.clone();
+            }
+        }
+    }
+
+    /// Menu entries the app has a better home for than a dialog: the file dialogs, the panels
+    /// that already drive these commands, and the windows built for them. Returns whether the
+    /// entry was dealt with here.
+    fn menu_intercept(&mut self, ctx: &egui::Context, id: &str) -> bool {
+        use crate::state::CloningTechnique as Tech;
+        // A view that drives this command, with its own inputs and results: show it rather
+        // than ask for parameters a second, poorer way.
+        let view = match id {
+            "design_primers" | "screening_primers" | "screening_digest" | "add_primer"
+            | "edit_primer" | "remove_primer" => Some(View::Primers),
+            "add_feature"
+            | "update_feature"
+            | "remove_feature"
+            | "detect_features"
+            | "import_annotations"
+            | "feature_library_build"
+            | "feature_library_add"
+            | "feature_library_download" => Some(View::Features),
+            "align_to_reference" | "align_sequences" => Some(View::Align),
+            "set_notes" => Some(View::Notes),
+            _ if id.starts_with("crispr_") => Some(View::Crispr),
+            _ => None,
+        };
+        if let Some(view) = view {
+            self.state.view = view;
+            self.state.active_experiment = None;
+            return true;
+        }
+        match id {
+            "open" => self.open_dialog(),
+            "save" => self.save(),
+            // Both gene commands are driven from the one window: it takes the symbol, lists
+            // the candidates a name matches, and opens the one chosen.
+            "gene_search" | "gene_open" => self.gene.open = true,
+            "find" => {
+                self.show_sequence();
+                self.find.open();
+            }
+            "copy_selection" => {
+                self.copy_selection(ctx, "plain");
+            }
+            "blast_search" => self.blast(ctx, json!({})),
+            // The cloning commands are the steps of a cloning experiment: start one with the
+            // technique the entry names, at its first step.
+            "restriction_clone" => self.start_cloning(Tech::Restriction),
+            "gateway_clone" => self.start_cloning(Tech::GatewayLr),
+            "assemble" => self.start_cloning(Tech::Gibson),
+            "topo_clone" => self.start_cloning(Tech::TopoTa),
+            "mutagenesis" => self.start_cloning(Tech::Mutagenesis),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Show the sequence, where the find and go-to bars live, unless the map (which has them
+    /// too) is already up.
+    fn show_sequence(&mut self) {
+        self.state.active_experiment = None;
+        if !matches!(self.state.view, View::Map | View::Sequence) {
+            self.state.view = View::Sequence;
+        }
+    }
+
+    /// Run `blast_search` and open what it returns in the browser.
+    fn blast(&mut self, ctx: &egui::Context, params: Value) {
+        let Some(r) = self.run("blast_search", params) else {
+            return;
+        };
+        let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+        let program = r.get("program").and_then(Value::as_str).unwrap_or("BLAST");
+        let n = r.get("query_length").and_then(Value::as_u64).unwrap_or(0);
+        match crate::browser::open(ctx, url) {
+            Ok(()) => {
+                self.state.status = Some(format!(
+                    "Opened NCBI {program} in your browser with {n} residues; press BLAST there to search"
+                ));
+            }
+            Err(e) => self.status_error(e),
+        }
+    }
+
+    /// Start an experiment of this kind over the open documents.
+    fn start_experiment(&mut self, kind: crate::state::ExperimentKind) {
+        let mut open: Vec<u64> = self.session.documents().iter().map(|d| d.id).collect();
+        // Check Reads takes the first document as its construct: the active one.
+        if kind == crate::state::ExperimentKind::Reads
+            && let Some(active) = self.session.active_document_id()
+        {
+            open.retain(|id| *id != active);
+            open.insert(0, active);
+        }
+        self.state.new_experiment(kind, open);
+    }
+
+    /// Start a cloning experiment with its technique already chosen.
+    fn start_cloning(&mut self, technique: crate::state::CloningTechnique) {
+        self.start_experiment(crate::state::ExperimentKind::Cloning);
+        if let Some(e) = self.state.experiments.last_mut() {
+            e.technique = technique;
+        }
+    }
+
+    /// Choose an experiment file and open it.
+    fn pick_experiment(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            if let Err(e) =
+                crate::web::pick_files(&self.web_inbox, ".sslab,.ssexp", false, &self.ctx)
+            {
+                self.status_error(format!("the file picker didn't open: {e}"));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("SnappieSnap experiment", &["sslab", "ssexp"])
+                .pick_file()
+            {
+                self.open_experiment(&path.to_string_lossy());
+            }
+        }
+    }
+
+    /// The parameter dialog of a menu command, while one is open.
+    fn command_dialog(&mut self, ctx: &egui::Context) {
+        use crate::command_dialog::DialogAction;
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        match crate::command_dialog::window(ctx, &self.tokens, &mut dialog) {
+            Some(DialogAction::Run(id, params)) => {
+                if self.run(&id, params).is_none() {
+                    // It failed: the dialog stays up with what the command said, so what was
+                    // typed isn't lost. A question about unsaved changes sets no status and
+                    // puts up its own dialog, which runs the command itself when answered.
+                    if let Some(said) = self.state.status.clone() {
+                        dialog.error = Some(said);
+                        self.dialog = Some(dialog);
+                    }
+                }
+            }
+            Some(DialogAction::Cancel) => {}
+            None => self.dialog = Some(dialog),
+        }
+    }
+
+    /// The About window: what this build is, and what it is not.
+    fn about(&mut self, ctx: &egui::Context) {
+        if !self.state.about {
+            return;
+        }
+        let t = self.tokens;
+        let mut open = true;
+        let mut repository = false;
+        egui::Window::new("About SnappieSnap")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("SnappieSnap").heading().strong());
+                    ui.label(
+                        RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .color(t.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.label("An open-source molecular biology application, written in Rust.");
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "SnappieSnap is an independent project. It is not affiliated with \
+                             or endorsed by SnapGene or Dotmatics.",
+                        )
+                        .small()
+                        .color(t.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    repository = ui.button("Repository").clicked();
+                    ui.add_space(4.0);
+                });
+            });
+        if repository && let Err(e) = crate::browser::open(ctx, crate::updates::REPOSITORY) {
+            self.status_error(e);
+        }
+        self.state.about = open;
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let t = self.tokens;
         // While an experiment tab is shown, the buttons that act on a construct are off.
@@ -1799,6 +2149,10 @@ impl App {
             }
             if tool_button(ui, &t, Icon::Open, "Open", true) {
                 self.open_dialog();
+            }
+            // Fetching a gene by name is a way of opening one, so it sits beside Open.
+            if tool_button(ui, &t, Icon::Gene, "Gene", true) {
+                self.gene.open = !self.gene.open;
             }
             if tool_button(ui, &t, Icon::Save, "Save", has_doc) {
                 self.save();
@@ -1865,31 +2219,12 @@ impl App {
                         .color(t.text_muted),
                 );
             });
-            #[cfg(target_arch = "wasm32")]
-            if open_file
-                && let Err(e) =
-                    crate::web::pick_files(&self.web_inbox, ".sslab,.ssexp", false, &self.ctx)
-            {
-                self.status_error(format!("the file picker didn't open: {e}"));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if open_file
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("SnappieSnap experiment", &["sslab", "ssexp"])
-                    .pick_file()
-            {
-                self.open_experiment(&path.to_string_lossy());
+            if open_file {
+                let ctx = ui.ctx().clone();
+                self.pick_experiment(&ctx);
             }
             if let Some(kind) = chosen {
-                let mut open: Vec<u64> = self.session.documents().iter().map(|d| d.id).collect();
-                // Check Reads takes the first document as its construct: the active one.
-                if kind == crate::state::ExperimentKind::Reads
-                    && let Some(active) = self.session.active_document_id()
-                {
-                    open.retain(|id| *id != active);
-                    open.insert(0, active);
-                }
-                self.state.new_experiment(kind, open);
+                self.start_experiment(kind);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match self.state.theme {
@@ -4794,7 +5129,16 @@ impl App {
         let chrome = egui::Frame::new()
             .fill(t.chrome)
             .inner_margin(egui::Margin::symmetric(8, 4));
-        // Document tabs on top: the toolbar and views below act on the active one.
+        // The menu bar above everything: it is the one place where every command the app
+        // offers can be found, whatever view is up.
+        egui::Panel::top("menu")
+            .frame(
+                egui::Frame::new()
+                    .fill(t.chrome)
+                    .inner_margin(egui::Margin::symmetric(6, 2)),
+            )
+            .show(ui, |ui| self.menu_bar(ui));
+        // Document tabs: the toolbar and views below act on the active one.
         egui::Panel::top("documents")
             .frame(egui::Frame::new().fill(t.panel).inner_margin(egui::Margin {
                 left: 8,
@@ -4856,6 +5200,9 @@ impl App {
         #[cfg(target_arch = "wasm32")]
         self.web_save_dialog(&ctx);
         self.preferences(&ctx);
+        self.about(&ctx);
+        self.command_dialog(&ctx);
+        self.gene_window(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.gel_export_dialog(&ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -4962,6 +5309,169 @@ mod tests {
     use snappiesnap_engine::script;
 
     use super::*;
+
+    /// A document with a little of everything, for the menu tests. (A helper, not a test, so
+    /// the never-crash lints apply to it: a failure here shows up as the missing document the
+    /// tests then assert on.)
+    fn with_document() -> App {
+        let mut session = Session::new();
+        let made = session.execute(
+            "new",
+            json!({
+                "name": "pMenu",
+                "residues": "ATGCGAATTCGGCCTTAAGGATCCAAATTTGGGCCC".repeat(8),
+                "topology": "circular"
+            }),
+        );
+        assert!(made.is_ok(), "{made:?}");
+        App::headless(session)
+    }
+
+    /// Every command in the bar can be chosen, and choosing it does one of the three things
+    /// the menu promises: it opens the panel or window that drives it, it asks for the
+    /// parameters it cannot run without, or it runs. No entry is a dead end, and none panics.
+    #[test]
+    fn every_menu_entry_leads_somewhere() {
+        let mut app = with_document();
+        let ctx = egui::Context::default();
+        // What the bar offers, and whether each one should ask for parameters first.
+        let ids: Vec<String> = {
+            let mut v = Vec::new();
+            fn walk(items: &[crate::menu::Item], v: &mut Vec<String>) {
+                for i in items {
+                    match i {
+                        crate::menu::Item::Entry(e) => {
+                            if let crate::menu::Choice::Command(id) = &e.choice {
+                                v.push(id.clone());
+                            }
+                        }
+                        crate::menu::Item::Sub(_, inner) => walk(inner, v),
+                        crate::menu::Item::Separator => {}
+                    }
+                }
+            }
+            for g in &app.menu {
+                walk(&g.items, &mut v);
+            }
+            v
+        };
+        assert!(ids.len() >= 50, "{} commands in the bar", ids.len());
+        let asks: std::collections::BTreeMap<String, bool> = ids
+            .iter()
+            .filter_map(|id| {
+                app.session
+                    .registry()
+                    .get(id)
+                    .map(|spec| (id.clone(), crate::menu::asks_for_params(spec)))
+            })
+            .collect();
+        for id in &ids {
+            // The three that reach outside the app: a file dialog, a file dialog, and the
+            // browser. They are chosen by hand, not by a test.
+            if matches!(id.as_str(), "open" | "save" | "blast_search") {
+                continue;
+            }
+            app.dialog = None;
+            app.state.view = View::Map;
+            app.gene.open = false;
+            app.find.open = false;
+            let before = app.state.experiments.len();
+            app.menu_command(&ctx, id);
+            let went_somewhere = app.dialog.is_some()
+                || app.state.view != View::Map
+                || app.gene.open
+                || app.find.open
+                || app.state.experiments.len() != before;
+            let asks = asks.get(id).copied().unwrap_or(false);
+            assert!(
+                went_somewhere || !asks,
+                "{id} needs parameters but the menu neither asked for them nor opened a panel"
+            );
+            if let Some(dialog) = &app.dialog {
+                assert_eq!(&dialog.id, id);
+                assert!(!dialog.fields.is_empty(), "{id} opened an empty dialog");
+            }
+        }
+    }
+
+    /// A command that needs a region is handed the selection, so a menu edit means "here".
+    #[test]
+    fn a_dialog_starts_from_the_selection() {
+        let mut app = with_document();
+        let ctx = egui::Context::default();
+        app.run("select", json!({ "range": { "start": 10, "end": 20 } }));
+        app.menu_command(&ctx, "delete");
+        let dialog = app
+            .dialog
+            .as_ref()
+            .expect("Delete Residues asks for a range");
+        let range = dialog
+            .fields
+            .iter()
+            .find(|f| f.name == "range")
+            .expect("a range field");
+        assert!(
+            range.text.contains("10") && range.text.contains("20"),
+            "{:?}",
+            range.text
+        );
+        // And running it from there deletes exactly that.
+        let before = app.session.document().map(|d| d.molecule.len()).unwrap();
+        let params = dialog.params().unwrap();
+        app.run("delete", params);
+        let after = app.session.document().map(|d| d.molecule.len()).unwrap();
+        assert_eq!(before - after, 10);
+    }
+
+    /// The panels keep their own commands: choosing one from the menu shows the panel rather
+    /// than asking for the same parameters a second, poorer way.
+    #[test]
+    fn a_command_with_a_panel_of_its_own_opens_the_panel() {
+        let mut app = with_document();
+        let ctx = egui::Context::default();
+        for (id, view) in [
+            ("crispr_guides", View::Crispr),
+            ("design_primers", View::Primers),
+            ("detect_features", View::Features),
+            ("align_sequences", View::Align),
+            ("set_notes", View::Notes),
+        ] {
+            app.dialog = None;
+            app.state.view = View::Map;
+            app.menu_command(&ctx, id);
+            assert_eq!(app.state.view, view, "{id}");
+            assert!(app.dialog.is_none(), "{id} asked for parameters as well");
+        }
+        // Both gene entries lead to the one window that fetches genes by name.
+        for id in ["gene_search", "gene_open"] {
+            app.gene.open = false;
+            app.menu_command(&ctx, id);
+            assert!(app.gene.open, "{id}");
+        }
+        // A cloning command starts a cloning experiment with its technique already chosen.
+        app.menu_command(&ctx, "gateway_clone");
+        assert_eq!(
+            app.state.experiments.last().map(|e| e.technique),
+            Some(crate::state::CloningTechnique::GatewayLr)
+        );
+    }
+
+    /// The bar, a parameter dialog and the About window all draw.
+    #[test]
+    fn the_menu_bar_a_dialog_and_about_draw() {
+        let mut app = with_document();
+        let ctx = egui::Context::default();
+        app.menu_command(&ctx, "insert");
+        let dialog = app.dialog.as_ref().expect("Insert Residues asks");
+        let names: Vec<&str> = dialog.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["at", "residues"], "required fields come first");
+        app.state.about = true;
+        let image = app.render(900, 650, 1.0).unwrap();
+        assert_eq!(image.size, [900, 650]);
+        // Drawing changes nothing: the dialog is still waiting and About is still open.
+        assert!(app.dialog.is_some());
+        assert!(app.state.about);
+    }
 
     /// Edits made in the app with `--record` replay to the same document.
     #[test]

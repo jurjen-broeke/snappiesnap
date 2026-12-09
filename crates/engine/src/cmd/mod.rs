@@ -20,6 +20,7 @@ mod feature;
 mod file;
 mod files;
 mod find;
+mod gene;
 mod history;
 mod library;
 mod msa;
@@ -41,6 +42,7 @@ use crate::{CmdError, CommandSpec};
 pub(crate) fn all() -> Vec<CommandSpec> {
     let mut v = Vec::new();
     v.extend(file::specs());
+    v.extend(gene::specs());
     v.extend(files::specs());
     v.extend(edit::specs());
     v.extend(navigate::specs());

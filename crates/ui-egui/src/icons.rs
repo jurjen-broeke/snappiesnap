@@ -1,7 +1,7 @@
 //! Icons drawn in code (AGENTS.md › Assets and brand): simple geometric glyphs of our own
 //! design, so there are no image assets to license.
 
-use eframe::egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -27,6 +27,8 @@ pub enum Icon {
     SingleLine,
     /// Sequences aligned under the document ("Align with").
     AlignWith,
+    /// A gene fetched by name from a public database.
+    Gene,
 }
 
 /// Draw `icon` inside `rect` with `color`.
@@ -90,6 +92,17 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             poly(&[p(0.45, -0.65), p(0.8, -0.35), p(0.45, -0.05)]);
             poly(&[p(0.8, 0.4), p(-0.8, 0.4)]);
             poly(&[p(-0.45, 0.1), p(-0.8, 0.4), p(-0.45, 0.7)]);
+        }
+        Icon::Gene => {
+            // A gene on a chromosome: a line with a thicker stretch on it, under a magnifier.
+            poly(&[p(-0.85, 0.45), p(0.85, 0.45)]);
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(-0.35, 0.25), p(0.35, 0.65)),
+                0.0,
+                color,
+            );
+            painter.circle_stroke(c + vec2(-s * 0.1, -s * 0.22), s * 0.3, stroke);
+            poly(&[p(0.25, -0.05), p(0.65, 0.3)]);
         }
         Icon::Sidebar => {
             // A window with a panel on the left.

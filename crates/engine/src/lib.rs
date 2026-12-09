@@ -22,6 +22,7 @@ pub mod gel;
 mod http;
 mod log;
 pub mod matched;
+pub mod ncbi;
 pub mod oligos;
 pub mod paths;
 mod platform;

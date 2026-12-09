@@ -1122,6 +1122,9 @@ pub struct UiState {
     pub enzyme_set: EnzymeSet,
     /// The background of the map and sequence views (Preferences).
     pub map_background: CanvasColors,
+    /// The About window is open: what this build is, and who made it.
+    #[serde(default)]
+    pub about: bool,
     /// The Preferences window is open, and the category it shows.
     pub preferences: bool,
     pub preferences_page: crate::preferences::PrefsPage,
@@ -1174,6 +1177,7 @@ impl Default for UiState {
             translation: Translation::default(),
             enzyme_set: EnzymeSet::default(),
             map_background: CanvasColors::default(),
+            about: false,
             preferences: false,
             preferences_page: crate::preferences::PrefsPage::default(),
             ui_scale: 1.0,
