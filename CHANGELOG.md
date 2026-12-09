@@ -4,6 +4,15 @@ What each version of SnappieSnap added and fixed, newest first.
 
 Versions are numbered 0.x.y. A version that adds features raises x. A version that only fixes things raises y. Each entry lists **Added** (new features) and **Fixed** (things that were broken or didn't work) separately.
 
+## 0.57.0 (2026-12-09)
+
+### Added
+
+- **CFD off-target scoring, with the weights you bring.** CFD (Doench et al. 2016) is the number most guide-design tools print beside a mismatch count, but it is not an equation: it is a table of measured activities that comes with the paper, and the copy that circulates with other tools has no licence beside it. SnappieSnap therefore ships no CFD weights at all. *Install CFD matrix…* in the CRISPR tab's off-target block takes the table from your own copy, in the naming the paper uses (`rU:dG,13`), from a file or pasted text, and keeps it on this machine only. Off-target reports then carry a CFD score per hit and a CFD specificity for the guide, and every one of them names the matrix it used.
+- **A partial table is used for what it covers.** The reply to an install says how much of a complete table is there — 12 substitutions at each of the 20 spacer positions, plus 16 PAM dinucleotides — and names what is missing. A hit whose weight the table lacks is reported without a CFD number, with the key named, rather than having 1.0 stand in for a measurement that isn't there; and there is no guide-level CFD specificity unless every off-target found could be scored, because a partial sum flatters a guide.
+- **Nothing is implied by its absence.** Without a matrix, every off-target report says CFD was not computed and why, so a blank column is never read as a clean result. Mismatch counts, mismatch positions and MIT/Hsu scores need no dataset and are reported either way. The guide-level CFD aggregate is `100/(1 + Σ CFD)`, the form SnappieSnap already uses for MIT/Hsu: the paper publishes per-site weights and no aggregate, and the report says so.
+- **Also available headless** as `crispr_cfd_install`, `crispr_cfd_status` and `crispr_cfd_remove`, with `cfd` on every off-target hit and `cfd_specificity` on the report.
+
 ## 0.56.0 (2026-12-08)
 
 ### Added

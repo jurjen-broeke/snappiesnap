@@ -4,6 +4,7 @@ mod align;
 mod annotations;
 mod binding;
 mod blast;
+mod cfd;
 mod clipboard;
 
 /// The text a copy puts on the clipboard: the window uses it for constructs that are not
@@ -55,6 +56,7 @@ pub(crate) fn all() -> Vec<CommandSpec> {
     v.extend(translate::specs());
     v.extend(cloning::specs());
     v.extend(crispr::specs());
+    v.extend(cfd::specs());
     v.extend(history::specs());
     v.extend(topo::specs());
     v.extend(align::specs());

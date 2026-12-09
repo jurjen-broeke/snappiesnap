@@ -61,10 +61,12 @@
 //! for any nuclease or spacer length the published weights do not cover rather than being
 //! stretched to fit.
 //!
-//! The CFD score (Doench J. G. et al. (2016) Nat. Biotechnol. 34:184-191) is **not** computed:
-//! its matrix is a supplementary table whose licence has not been settled, and SnappieSnap
-//! vendors no dataset it cannot attribute. A note in the report says so, so its absence is
-//! never mistaken for a perfect result.
+//! The CFD score of Doench J. G. et al. (2016) Nat. Biotechnol. 34:184-191 is computed only
+//! when the user has installed its weight matrix themselves: it is a measured dataset whose
+//! licence has not been settled, and SnappieSnap vendors no dataset it cannot attribute. See
+//! [`crate::crispr::cfd`], which holds the algorithm and reads a table the user installs, and
+//! scores a report with [`crate::crispr::cfd::annotate`]. Until one is installed a note in the
+//! report says CFD was not computed, so its absence is never mistaken for a perfect result.
 
 use std::collections::BTreeSet;
 
@@ -97,6 +99,11 @@ pub const SEED: usize = 12;
 pub const MAX_SPACE: usize = 500_000_000;
 /// Spacer length the MIT/Hsu weights are published for.
 const HSU_LEN: usize = 20;
+
+/// Said in every report that has no CFD score, so its absence is never read as a clean result.
+/// [`crate::crispr::cfd::annotate`] replaces it with a note naming the matrix it used.
+pub(super) const CFD_ABSENT: &str = "no CFD score: its weights are a measured dataset whose licence is unsettled, so \
+     SnappieSnap ships none. Install the matrix from Doench 2016 yourself to have this column";
 
 /// Per-position mismatch weights of Hsu P. D. et al. (2013) Nat. Biotechnol. 31:827-832, from
 /// the PAM-distal end of a 20-base spacer (index 0) to the PAM-proximal end (index 19). A
@@ -200,6 +207,10 @@ pub struct OffTarget {
     /// The MIT/Hsu score of this site, 0-100, where available. See [`mit_hit_score`]. `None`
     /// for a bulged hit: the published weights are for substitutions.
     pub score: Option<f64>,
+    /// The CFD score of this site, 0-1, when the user has installed the matrix it needs (see
+    /// [`crate::crispr::cfd`]). `None` when none is installed, when the matrix lacks a weight
+    /// this site needs, or where CFD does not apply: SnappieSnap ships no CFD weights.
+    pub cfd: Option<f64>,
     /// Features of the source molecule the protospacer overlaps.
     pub in_features: Vec<String>,
     /// Whether this is the guide's intended site: no mismatches at all.
@@ -232,6 +243,9 @@ pub struct Report {
     /// `None` when the scores aren't available, or when the search was cut short and a partial
     /// sum would flatter the guide.
     pub specificity: Option<f64>,
+    /// The same aggregate, from the CFD scores instead: `100/(1 + Σ CFD)`. `None` unless a
+    /// CFD matrix is installed and every off-target found could be scored with it.
+    pub cfd_specificity: Option<f64>,
     /// Hits, fewest mismatches first.
     pub hits: Vec<OffTarget>,
     /// Bulged bases the search allowed: 0, or 1 when bulges were searched.
@@ -417,11 +431,7 @@ pub fn search(
             n.name
         ));
     }
-    notes.push(
-        "no CFD score: its matrix is a supplementary table whose licence is unsettled, so it is \
-         not shipped"
-            .to_string(),
-    );
+    notes.push(CFD_ABSENT.to_string());
     if bulges == 0 {
         notes.push(
             "bulges were not searched: only sites of the same length as the spacer were \
@@ -471,6 +481,9 @@ pub fn search(
         pam: n.pam.clone(),
         max_mismatches,
         specificity,
+        // No CFD weight ships with SnappieSnap: `cfd::annotate` fills this in when the user
+        // has installed a matrix.
+        cfd_specificity: None,
         hits,
         bulges,
         found,
@@ -725,6 +738,9 @@ pub(super) fn assemble(site: &Site, n: &Nuclease, spacer_len: usize, f: Found<'_
         in_seed,
         bulge,
         score,
+        // Filled in afterwards by `cfd::annotate`, and only when the user has installed a
+        // matrix: no CFD weight ships with SnappieSnap.
+        cfd: None,
         in_features,
         exact: false,
     }

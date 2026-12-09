@@ -119,6 +119,12 @@ pub fn session() -> Session {
             .with_file("runs/experiment.sslab", experiment_file())
             .with_file("experiment.sslab", experiment_file())
             .with_file("withrefm.txt", WITHREFM.as_bytes().to_vec())
+            // A tiny synthetic CFD table, so `crispr_cfd_install`'s file path has something to
+            // read. The weights are made up: no published CFD value is in this repository.
+            .with_file(
+                "cfd_weights.csv",
+                b"# synthetic weights, not from any paper\nrU:dG,13,0.5\nGG,1.0\n".to_vec(),
+            )
             .with_file(
                 "insert.fa",
                 b">insert\nAAGCTTCCGGAATTCGGCCAAGCTT\n".to_vec(),

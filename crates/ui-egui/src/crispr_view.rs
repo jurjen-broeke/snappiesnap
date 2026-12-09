@@ -36,6 +36,10 @@ pub enum CrisprAction {
     BuildIndex(Value),
     /// Predict the deletions end joining makes likely: `crispr_mmej` params.
     Deletions(Value),
+    /// Choose the file holding the user's own CFD weights, and install them.
+    InstallCfd,
+    /// Delete the installed CFD weights.
+    RemoveCfd,
     /// Preview or make a base edit: `crispr_base_edit` params.
     BaseEdit(Value),
     /// Preview or make a prime edit: `crispr_prime_edit` params.
@@ -151,6 +155,9 @@ pub struct ShownHit {
     /// The looped-out base in words, when this hit needed a bulge.
     pub bulge: Option<String>,
     pub score: Option<f64>,
+    /// The CFD score, 0-1, when the user has installed the matrix it needs. SnappieSnap ships
+    /// no CFD weights, so this is `None` until they do.
+    pub cfd: Option<f64>,
     pub in_features: Vec<String>,
     pub exact: bool,
 }
@@ -161,6 +168,10 @@ pub struct OffTargets {
     pub guide: String,
     pub spacer: String,
     pub specificity: Option<f64>,
+    /// The same aggregate from the CFD scores, when a matrix is installed.
+    pub cfd_specificity: Option<f64>,
+    /// Whether any hit carries a CFD score, which is how the panel knows to show the column.
+    pub has_cfd: bool,
     /// What was searched, in words. Always shown beside the number.
     pub searched: String,
     pub hits: Vec<ShownHit>,
@@ -278,6 +289,10 @@ pub struct CrisprState {
     pub ot_bulge_mismatches: usize,
     /// What the last index build said.
     pub index_result: Option<Result<String, String>>,
+    /// What installing or removing the CFD weights said, shown where the button is.
+    pub cfd_result: Option<Result<String, String>>,
+    /// Whether a CFD matrix is installed, so the panel can say what the column means.
+    pub cfd_installed: bool,
     /// What the last off-target search found.
     pub off_targets: Option<Result<OffTargets, String>>,
     /// The guide the end-joining prediction is for, by name.
@@ -361,6 +376,8 @@ impl Default for CrisprState {
             results: None,
             notes: Vec::new(),
             found: 0,
+            cfd_result: None,
+            cfd_installed: false,
             cutting_with: Vec::new(),
             repair: RepairKind::default(),
             delete_before: 0,
@@ -491,6 +508,7 @@ impl CrisprState {
                     .unwrap_or_default()
                     .to_string(),
                 specificity: v.get("specificity").and_then(Value::as_f64),
+                cfd_specificity: v.get("cfd_specificity").and_then(Value::as_f64),
                 searched: v
                     .get("searched")
                     .and_then(Value::as_str)
@@ -498,6 +516,10 @@ impl CrisprState {
                     .to_string(),
                 found: v.get("found").and_then(Value::as_u64).unwrap_or(0) as usize,
                 notes: strings(v.get("notes")),
+                has_cfd: v
+                    .get("hits")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|h| h.get("cfd").is_some_and(|c| !c.is_null()))),
                 hits: v
                     .get("hits")
                     .and_then(Value::as_array)
@@ -841,6 +863,7 @@ fn parse_hit(v: &Value) -> Option<ShownHit> {
         in_seed: v.get("in_seed").and_then(Value::as_bool).unwrap_or(false),
         bulge: v.get("bulge").and_then(bulge_text),
         score: v.get("score").and_then(Value::as_f64),
+        cfd: v.get("cfd").and_then(Value::as_f64),
         in_features: strings(v.get("in_features")),
         exact: v.get("exact").and_then(Value::as_bool).unwrap_or(false),
     })
@@ -1603,6 +1626,55 @@ pub fn show_deletions(
 }
 
 /// What a `crispr_index_build` answer says, in one line for the panel.
+/// What installing a CFD matrix said, in one or two sentences: how much of a complete table
+/// arrived, and what it is missing. Never a bare "done": a partial table scores only part of a
+/// report, and the user has to know which part.
+pub fn cfd_message(v: &Value) -> String {
+    let coverage = v.get("coverage").cloned().unwrap_or_default();
+    let number = |k: &str| coverage.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let complete = coverage
+        .get("complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut text = format!(
+        "Installed {} of {} substitution weights and {} of {} PAM weights.",
+        number("mismatch"),
+        number("mismatch_wanted"),
+        number("pam"),
+        number("pam_wanted"),
+    );
+    if complete {
+        text.push_str(" Every weight a 20-base Cas9 guide can need is there.");
+    } else {
+        let missing: Vec<String> = coverage
+            .get("missing")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        text.push_str(&format!(
+            " {} missing, so a hit that needs one is reported without a CFD number.",
+            number("missing_count"),
+        ));
+        if !missing.is_empty() {
+            text.push_str(&format!(" Missing, for example: {}.", missing.join(", ")));
+        }
+    }
+    for note in v
+        .get("read_notes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        text.push(' ');
+        text.push_str(note);
+    }
+    text
+}
+
 pub fn index_message(v: &Value) -> String {
     let index = v.get("index").cloned().unwrap_or_default();
     let number = |k: &str| index.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -1729,6 +1801,52 @@ pub fn show_offtargets(
             action = Some(CrisprAction::BuildIndex(state.index_params()));
         }
     });
+    // CFD needs weights SnappieSnap may not ship (plan/adr/0009), so the user installs their
+    // own copy and the row says so rather than leaving an empty column unexplained.
+    ui.horizontal_wrapped(|ui| {
+        let installed = state.cfd_installed;
+        ui.label(
+            RichText::new(if installed {
+                "CFD: scored with your installed matrix"
+            } else {
+                "CFD: not computed"
+            })
+            .small()
+            .color(if installed { t.text } else { t.text_muted }),
+        )
+        .on_hover_text(
+            "CFD (Doench et al. 2016) is a table of measured weights, not an equation. Its \
+             licence is unsettled, so SnappieSnap ships none: install your own copy and the \
+             score appears, naming the matrix it came from",
+        );
+        if ui
+            .small_button(if installed {
+                "Replace\u{2026}"
+            } else {
+                "Install CFD matrix\u{2026}"
+            })
+            .on_hover_text(
+                "A text, CSV or TSV file of weights in the published naming (rU:dG,13 for a \
+                 mismatch, GG for a PAM), one a line. It is kept on this machine only",
+            )
+            .clicked()
+        {
+            action = Some(CrisprAction::InstallCfd);
+        }
+        if installed && ui.small_button("Remove").clicked() {
+            action = Some(CrisprAction::RemoveCfd);
+        }
+    });
+    if let Some(answer) = &state.cfd_result {
+        match answer {
+            Ok(text) => {
+                ui.label(RichText::new(text).small().color(t.text_muted));
+            }
+            Err(e) => {
+                ui.label(RichText::new(e).small().color(t.error));
+            }
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut state.ot_bulges, "and bulges")
             .on_hover_text(
@@ -1796,6 +1914,18 @@ fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<Crispr
         None => format!("searched {}", r.searched),
     };
     ui.label(RichText::new(headline).strong());
+    // The CFD aggregate comes from weights the user installed, and says so: SnappieSnap ships
+    // none, and the form of the sum is ours rather than published.
+    if let Some(c) = r.cfd_specificity {
+        ui.label(
+            RichText::new(format!("{} % by CFD", round1(c)))
+                .small()
+                .color(t.text_muted),
+        )
+        .on_hover_text(
+            "100/(1 + the sum of the off-target CFD scores), from the matrix you installed.              Doench 2016 publishes the per-site weights and no aggregate",
+        );
+    }
     let others = r.hits.iter().filter(|h| !h.exact).count();
     ui.label(
         RichText::new(format!(
@@ -1809,7 +1939,7 @@ fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<Crispr
     );
     egui::Grid::new("crispr-offtargets")
         .striped(true)
-        .num_columns(8)
+        .num_columns(if r.has_cfd { 9 } else { 8 })
         .spacing(vec2(14.0, 4.0))
         .show(ui, |ui| {
             for h in [
@@ -1822,6 +1952,14 @@ fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<Crispr
                 "Score",
                 "In",
             ] {
+                // CFD sits beside the MIT/Hsu score, and only when there is a matrix to
+                // compute it from.
+                if h == "In" && r.has_cfd {
+                    ui.label(RichText::new("CFD").small().color(t.text_muted))
+                        .on_hover_text(
+                            "CFD score, 0-1, from the matrix you installed (Doench 2016).                              SnappieSnap ships no CFD weights",
+                        );
+                }
                 ui.label(RichText::new(h).small().color(t.text_muted));
             }
             ui.end_row();
@@ -1896,6 +2034,18 @@ fn show_hits(ui: &mut Ui, t: &Tokens, r: &OffTargets, action: &mut Option<Crispr
                     .small(),
                 )
                 .on_hover_text("MIT/Hsu score, 0-100: how likely this site is to be cut");
+                if r.has_cfd {
+                    ui.label(
+                        RichText::new(match hit.cfd {
+                            Some(c) => format!("{c:.3}"),
+                            None => "-".to_string(),
+                        })
+                        .small(),
+                    )
+                    .on_hover_text(
+                        "CFD score, 0-1: the product of the installed matrix's weights for the                          bases that differ and for this PAM. A dash means the matrix has no                          weight for this site, or that CFD does not cover it",
+                    );
+                }
                 ui.label(
                     RichText::new(if hit.in_features.is_empty() {
                         "-".to_string()

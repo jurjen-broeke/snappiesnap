@@ -253,6 +253,14 @@ impl App {
             app.settings_path = Some(path);
         }
         app.follow_document_folder();
+        // Whether the user has installed CFD weights of their own, so the CRISPR tab can say
+        // what its CFD column means. SnappieSnap ships none (plan/adr/0009).
+        app.crispr.cfd_installed = app
+            .session
+            .execute("crispr_cfd_status", json!({}))
+            .ok()
+            .and_then(|v| v.get("installed").and_then(Value::as_bool))
+            .unwrap_or(false);
         // One check, now, after the settings say whether the user wants it.
         if options.check_for_updates && app.state.check_updates {
             app.update_check = Some(crate::updates::start(app.platform_handle()));
@@ -3635,6 +3643,37 @@ impl App {
                 {
                     self.crispr.ot_file = path.to_string_lossy().into_owned();
                 }
+            }
+            Some(CrisprAction::InstallCfd) => {
+                // The weights are the user's own copy: SnappieSnap ships none (plan/adr/0009).
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CFD weights", &["txt", "csv", "tsv"])
+                    .set_title("Choose your copy of the CFD matrix")
+                    .pick_file()
+                {
+                    let path = path.to_string_lossy().into_owned();
+                    let answer = self
+                        .session
+                        .execute(
+                            "crispr_cfd_install",
+                            json!({"path": path.clone(), "source": path}),
+                        )
+                        .map_err(|e| e.message);
+                    self.crispr.cfd_installed = answer.is_ok();
+                    self.crispr.cfd_result =
+                        Some(answer.map(|v| crate::crispr_view::cfd_message(&v)));
+                }
+            }
+            Some(CrisprAction::RemoveCfd) => {
+                let answer = self
+                    .session
+                    .execute("crispr_cfd_remove", json!({}))
+                    .map_err(|e| e.message);
+                self.crispr.cfd_installed = answer.is_err();
+                self.crispr.cfd_result = Some(answer.map(|_| {
+                    "Removed: off-target reports say CFD was not computed again.".to_string()
+                }));
             }
             Some(CrisprAction::BuildIndex(params)) => {
                 // Building reads the whole file, so what it found is reported where the

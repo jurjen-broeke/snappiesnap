@@ -650,11 +650,7 @@ impl GuideIndex {
                 self.spacer_len, n.name
             ));
         }
-        notes.push(
-            "no CFD score: its matrix is a supplementary table whose licence is unsettled, so \
-             it is not shipped"
-                .to_string(),
-        );
+        notes.push(super::offtarget::CFD_ABSENT.to_string());
         notes.push(
             "an index search does not look for bulges: it holds one fixed-length site per PAM, \
              so a bulged alignment has no base to spare. Ask for bulges and the direct scan \
@@ -698,6 +694,9 @@ impl GuideIndex {
             pam: n.pam.clone(),
             max_mismatches,
             specificity,
+            // No CFD weight ships with SnappieSnap: `cfd::annotate` fills this in when the
+            // user has installed a matrix.
+            cfd_specificity: None,
             hits,
             // An index holds one site per PAM occurrence, so there is no base to spare for a
             // bulged alignment: a search that wants bulges runs the direct scan instead.

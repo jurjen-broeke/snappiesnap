@@ -12,6 +12,7 @@
 //! places a guide could cut. See `plan/crispr.md`.
 
 pub mod base_edit;
+pub mod cfd;
 pub mod edit;
 pub mod guide;
 pub mod index;
@@ -22,6 +23,7 @@ pub mod prime;
 pub mod rna_guide;
 
 pub use base_edit::Editor;
+pub use cfd::{CfdError, CfdMatrix};
 pub use edit::{Break, CutReport, Guide, Outcome, Repair, cut, repair, still_a_target};
 pub use guide::{
     Candidate, FEATURE_KIND, NAME_PREFIX, Oligos, Options, OrderFormat, Report, candidates, order,

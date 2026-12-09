@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use snappiesnap_bio::cloning::assemble;
 use snappiesnap_bio::crispr::base_edit;
+use snappiesnap_bio::crispr::cfd;
 use snappiesnap_bio::crispr::edit::DEFAULT_MIN_ARM;
 use snappiesnap_bio::crispr::guide::{Options, OrderFormat, order, suggested_name};
 use snappiesnap_bio::crispr::mmej;
@@ -1483,7 +1484,7 @@ fn offtargets(s: &Session, p: OffTargetParams) -> Result<Value, CmdError> {
         }
         _ => {}
     }
-    let report = match report {
+    let mut report = match report {
         Some(r) => r,
         None => {
             let molecules = space(s, &p)?;
@@ -1501,6 +1502,11 @@ fn offtargets(s: &Session, p: OffTargetParams) -> Result<Value, CmdError> {
             r
         }
     };
+    // CFD is scored only with weights the user installed themselves: SnappieSnap ships none
+    // (see `cmd::cfd`). Without them the report already says CFD was not computed.
+    if let Some((matrix, source)) = super::cfd::installed(s) {
+        cfd::annotate(&mut report, &matrix, n, &source);
+    }
     let mut value = serde_json::to_value(&report)
         .map_err(|e| CmdError::new(ErrorCode::Internal, e.to_string()))?;
     if let Some(o) = value.as_object_mut() {
